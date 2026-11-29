@@ -297,8 +297,7 @@ async function runSearch({ reuse = false, keepExt = false, poll = false } = {}) 
 function renderResults(res) {
   $("results").innerHTML = res.results.map((r, i) => `
     <li class="hit">
-      <div class="dir">${esc(r.dir)}\\</div>
-      <div class="name">${esc(r.name)}</div>
+      <div class="where"><span class="dir">${esc(r.dir)}\\</span><span class="name">${esc(r.name)}</span></div>
       <div class="snip">${r.snippet}</div>
       ${fmtMedia(r.media)}
       <div class="meta">
