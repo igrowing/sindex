@@ -244,6 +244,39 @@ def test_open_folder_refuses_a_relative_path():
         control.open_folder("report.pdf")
 
 
+@pytest.fixture
+def service_session(monkeypatch):
+    """The installed service: Session 0, where startfile and Explorer have no desktop; records what is launched."""
+    launched = []
+    monkeypatch.setattr(control.usersession, "in_service_session", lambda: True)
+    monkeypatch.setattr(control.usersession, "launch", launched.append)
+    monkeypatch.setattr(control.os, "startfile", lambda path: pytest.fail("no desktop in Session 0"))
+    monkeypatch.setattr(control.subprocess, "run", lambda *a, **kw: pytest.fail("no desktop in Session 0"))
+    return launched
+
+
+def test_open_file_from_the_service_starts_the_helper_that_brings_the_viewer_to_the_front(service_session):
+    # a viewer started from Session 0 may not take the foreground and would stay behind the browser; the helper
+    # runs on the user's desktop, opens the file there and focuses its window
+    control.open_file(r"D:\Docs\my report.pdf")
+    assert len(service_session) == 1
+    assert service_session[0].endswith(r' show "D:\Docs\my report.pdf"')
+    assert "explorer.exe" not in service_session[0]
+
+
+def test_open_folder_from_the_service_selects_the_file_in_the_user_session(tmp_path, service_session):
+    f = tmp_path / "My Docs" / "report.pdf"
+    f.parent.mkdir()
+    f.write_bytes(b"x")
+    control.open_folder(str(f))
+    assert service_session == [f'explorer.exe /select,"{f}"']
+
+
+def test_open_folder_of_a_deleted_file_from_the_service_opens_its_folder(tmp_path, service_session):
+    control.open_folder(str(tmp_path / "deleted.pdf"))
+    assert service_session == [f'explorer.exe "{tmp_path}"']
+
+
 def test_open_api_can_open_the_folder_instead(web, monkeypatch):
     opened = []
     monkeypatch.setattr(control, "open_file", lambda path: opened.append(("file", path)))

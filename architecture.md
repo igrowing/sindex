@@ -173,7 +173,7 @@ Hard boundaries:
 * `extract/*` and `textnorm.py` never import `db`, `search`, `scanner`, `indexer`, `service`, `web`, `control` or
   `cli`. `extract` may use `config` and `throttle`.
 * SQL lives only in `db.py`, `search.py`, `control.py`, `scanner.py` and `indexer.py`. The web layer has none.
-* `ctypes` and pywin32 code lives only in `throttle.py`, `usn.py`, `service.py` and the service commands of `cli.py`.
+* `ctypes` and pywin32 code lives only in `throttle.py`, `usn.py`, `usersession.py`, `service.py` and the service commands of `cli.py`.
 * No module-level singletons. `Config`, connections and `Throttle` are passed as arguments and constructed at entry
   points (`cli.py`, `service.py`, `indexer.main`).
 
@@ -185,6 +185,8 @@ Hard boundaries:
 | `filters.py` | `PathFilter`: roots, exclusion globs, hidden files, `file_kind()` (content is read) and `lists_name()` (only the name is kept). |
 | `scanner.py` | One-directory-at-a-time walk that reconciles a subtree with the `files` and `names` tables and fills `queue`. |
 | `usn.py` | NTFS change journal (`Journal`, `Change`, `JournalError`), drive discovery. |
+| `usersession.py` | Starts a program on the logged-in user's desktop from the Session 0 service (Open file / Open folder), and the `show` helper that opens a file there and focuses its window. |
+| `launcher.py` | Command lines that start another sindex process (the indexer, internal helpers). |
 | `throttle.py` | `Throttle` (duty cycle, pause rules, read rate), `ThrottledReader`, Job Object and priority setup. |
 | `indexer.py` | The indexer process: queue loop, write batching, volumes, requests, maintenance, measuring the stored text of an older index, status file. |
 | `extract/__init__.py` | `kind_of`, `lists_name_only`, `file_ext`, `max_bytes`, `Context`, `MediaFields`, dispatch `extract()`. |
@@ -881,8 +883,8 @@ count so the limit holds for the whole indexer.
    `NotText` in `extract/*`; the journal raises `JournalError`; throttling raises `Stopped`.
 6. **Text goes through `textnorm`.** Stored text uses `normalize()`; queries use `search.build_match()`. Bypassing
    either silently breaks matching.
-7. **Windows code is isolated.** `ctypes` and pywin32 stay in `throttle.py`, `usn.py`, `service.py` and the service
-   commands of `cli.py`; there are no cross-platform shims.
+7. **Windows code is isolated.** `ctypes` and pywin32 stay in `throttle.py`, `usn.py`, `usersession.py`, `service.py` and
+   the service commands of `cli.py`; there are no cross-platform shims.
 8. **Dependencies are explicit.** `Config`, connections and throttles are passed as arguments; long-lived objects are
    built only at entry points.
 

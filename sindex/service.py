@@ -11,13 +11,13 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
 
 from . import config, control, datadir
 from .indexer import EXIT_RECYCLE
+from .launcher import frozen, indexer_command
 from .web.server import WebServer
 
 log = logging.getLogger(__name__)
@@ -25,33 +25,6 @@ log = logging.getLogger(__name__)
 SERVICE_NAME = "sindex"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CREATE_NO_WINDOW = 0x08000000
-
-
-def frozen() -> bool:
-    """Whether this runs from the PyInstaller executable instead of from a Python environment."""
-    return bool(getattr(sys, "frozen", False))
-
-
-def indexer_command(*args: str) -> list[str]:
-    """Command line that starts an indexer process.
-
-    The executable has no python.exe to run `-m sindex.indexer` with, so it carries the indexer as its own
-    `indexer` command.
-    """
-    if frozen():
-        return [sys.executable, "indexer", *args]
-    return [python_exe(), "-m", "sindex.indexer", *args]
-
-
-def python_exe() -> str:
-    """python.exe of this environment, even when hosted by pythonservice.exe."""
-    exe = Path(sys.executable)
-    if exe.name.lower() in ("python.exe", "pythonw.exe"):
-        return str(exe)
-    for candidate in (Path(sys.prefix) / "Scripts" / "python.exe", Path(sys.base_prefix) / "python.exe"):
-        if candidate.exists():
-            return str(candidate)
-    raise RuntimeError("cannot find python.exe")
 
 
 class Supervisor:

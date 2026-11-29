@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from . import config, db
+from . import config, db, launcher, usersession
 from .config import Config
 from .usn import fixed_drives
 
@@ -155,24 +155,31 @@ def list_folders(path: str) -> dict:
 def open_file(path: str) -> None:
     """Launch `path` in its OS-associated viewer, as a double-click in Explorer would.
 
-    Raises OSError when there is nothing associated with the file type, or when the caller has no desktop to
-    show it on: the installed service runs as LocalSystem in Session 0, which Windows isolates from the
-    interactive desktop, so this only actually shows something when sindex runs in your own session (for
-    example `sindex run` in a console).
+    Raises OSError when there is nothing associated with the file type or, in the installed service (LocalSystem
+    in Session 0, which has no desktop), when nobody is logged in at the console: it then starts a helper on the
+    desktop of that user that opens the file and focuses its window (see usersession.py).
     """
+    if usersession.in_service_session():
+        # a viewer started from Session 0 may not take the foreground; this helper opens the file and focuses it
+        usersession.launch(subprocess.list2cmdline(launcher.helper_command("show", path)))
+        return
     os.startfile(path)  # noqa: S606 -- token-gated like every other mutating action; see web/server.py
 
 
 def open_folder(path: str) -> None:
     """Show the folder of the file `path` in Explorer, with the file selected when it still exists.
 
-    Like open_file() it needs your own desktop session. FileNotFoundError says the folder is gone, ValueError
-    that `path` is not a full path.
+    Like open_file() it shows the result on the desktop of the logged-in user. FileNotFoundError says the
+    folder is gone, ValueError that `path` is not a full path.
     """
     if not os.path.isabs(path):
         raise ValueError(f"{path!r} is not a full path")
     folder = os.path.dirname(path)
+    service = usersession.in_service_session()
     if os.path.exists(path):
+        if service:
+            usersession.launch(f'explorer.exe /select,"{path}"')
+            return
         try:
             # A command line string on purpose: Explorer wants quotes around the path only, /select,"<path>".
             # A list would have Python quote "/select,..." as a whole, and Explorer then ignores it and opens
@@ -182,7 +189,10 @@ def open_folder(path: str) -> None:
             raise OSError("Explorer did not answer") from e
     elif os.path.isdir(folder):
         # token-gated like open_file(); the file is gone, so there is nothing to select
-        os.startfile(folder)
+        if service:
+            usersession.launch(f'explorer.exe "{folder}"')
+        else:
+            os.startfile(folder)
     else:
         raise FileNotFoundError(f"the folder {folder} no longer exists")
 

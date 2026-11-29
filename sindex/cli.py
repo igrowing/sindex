@@ -474,7 +474,13 @@ def cmd_stop(args) -> int:
     return 0
 
 
-INTERNAL_COMMANDS = {"service": cmd_service, "indexer": cmd_indexer}
+def cmd_show(args) -> int:
+    """Internal: run by the service on the user's desktop to open a file and focus its window."""
+    from .usersession import show
+    return 0 if show(args.rest[0]) else 1
+
+
+INTERNAL_COMMANDS = {"service": cmd_service, "indexer": cmd_indexer, "show": cmd_show}
 
 
 def main(argv: list[str] | None = None) -> int:

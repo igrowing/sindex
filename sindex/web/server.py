@@ -430,8 +430,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._json({"ok": True})
 
     def _open_file(self, path: str, *, folder: bool = False) -> None:
-        # only shows something when sindex runs interactively; the installed service has no desktop to use
-        # (LocalSystem in Session 0), so this fails there instead of silently doing nothing
+        # the installed service has no desktop (LocalSystem in Session 0); control starts the program in the
+        # session of the logged-in user, and fails loudly when there is none
         try:
             (control.open_folder if folder else control.open_file)(path)
         except (OSError, ValueError) as e:
