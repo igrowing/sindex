@@ -24,6 +24,7 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     env:
       PYTHONIOENCODING: utf-8  # console output of non-ASCII text, as AGENTS.md asks for scripts
+      COVERAGE_FILE: coverage.${{ matrix.os }}-${{ matrix.python-version }}  # one name per job: merged below
     steps:
       - uses: actions/checkout@v7
 
@@ -40,5 +41,69 @@ jobs:
         run: python -m ruff check sindex tests
 
       - name: Unit tests
+        id: tests
         # two tests of test_usn.py skip unless the shell is elevated; the hosted runner's is, so they may run here
-        run: python -m pytest
+        run: python -m pytest --cov --cov-report=
+
+      - name: Coverage report
+        # also after failed tests, but not when they did not run
+        if: success() || failure() && steps.tests.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "### Coverage: ${{ matrix.os }}, Python ${{ matrix.python-version }}"
+            python -m coverage report --format=markdown
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: success() || failure() && steps.tests.outcome == 'failure'
+        with:
+          name: ${{ env.COVERAGE_FILE }}
+          path: ${{ env.COVERAGE_FILE }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # what one system cannot run another one does: this is what the tests cover taken together
+  coverage:
+    needs: test
+    if: ${{ !cancelled() }}  # a failed job still counts with what it ran
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install
+        run: python -m pip install "coverage>=7.10.6"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: coverage.*
+          path: coverage-data
+          merge-multiple: true
+
+      - name: Combined report
+        run: |
+          jobs=$(ls coverage-data | wc -l)
+          python -m coverage combine coverage-data/coverage.*
+          {
+            echo "### Coverage of all systems together ($jobs of 6 test jobs)"
+            echo "Line by line: download coverage-report below, unzip it and open view.html."
+            echo
+            python -m coverage report --format=markdown
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report to click through
+        run: |
+          python -m coverage html -d coverage-html
+          python packaging/coverage_page.py coverage-html
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: coverage-html
+          if-no-files-found: error
+          retention-days: 30

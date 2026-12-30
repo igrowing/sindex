@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sindex"
-version = "0.4.8"
+version = "0.4.9"
 description = "Low-footprint full-text indexing service"
 requires-python = ">=3.12"
 dependencies = [
@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 build = ["pyinstaller>=6.10"]  # packaging/build.py: the Windows executable
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "pytest-cov>=7", "ruff>=0.6"]
 
 [project.scripts]
 sindex = "sindex.cli:main"
@@ -34,6 +34,12 @@ testpaths = ["tests"]
 faulthandler_timeout = 45  # a test that hangs shows where
 # deprecated APIs are fixed, not suppressed
 filterwarnings = ["error::DeprecationWarning"]
+
+[tool.coverage.run]
+source = ["sindex"]
+branch = true
+patch = ["subprocess"]  # the indexer and the extract workers run as processes of their own
+relative_files = true  # so that the reports of Windows, Linux and macOS can be merged
 
 [tool.ruff]
 line-length = 120

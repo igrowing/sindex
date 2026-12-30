@@ -45,6 +45,10 @@ Reading the USN journal needs administrator rights. Without them, sindex falls b
 .venv\Scripts\python -m pytest    # run tests/test_usn.py from an elevated prompt to test the journal
 ```
 
+For a coverage report, add `--cov --cov-report=term-missing` to the `pytest` command. GitHub shows one on the summary
+page of every test run, for each system and Python version, and offers the `coverage-report` download there: unzip it
+and open `view.html` to see line by line what all systems together cover.
+
 ## Debug
 
 - **Logs** are in `logs\` inside the data folder: `indexer.log`, `service.log` and `indexer-stderr.log`. The web UI

@@ -15,4 +15,5 @@ pyinstaller>=6.10
 
 # tests and lint ([project.optional-dependencies] dev)
 pytest>=8
+pytest-cov>=7
 ruff>=0.6
