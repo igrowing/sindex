@@ -200,6 +200,21 @@ with the file selected). A web page cannot start programs, so both ask the sinde
 Open folder therefore only works while sindex runs in your own desktop session (`sindex run`); the installed
 service runs in Windows' isolated session 0, where the request fails with a message instead of doing nothing.
 
+Tick **Preview** (next to *Export to CSV*) and a pane opens on the right; click a result to see its file there:
+
+- **Text, code and markdown** as written, with the search words marked and the view at the first one. A long file is
+  shown in parts of 200,000 characters. A file that only the case, wildcard or RegEx rules tell apart is marked by
+  those same rules; excluded words are not marked.
+- **Images** (jpg, png, gif, webp, avif, bmp, svg), **audio** (mp3, wav, ogg, opus, m4a, aac, flac) and **PDF** in the
+  browser's own viewers. Sound files have no readable content for sindex, so they are found only when
+  `index_all_names` is on.
+- Anything else (Office documents, HEIC, TIFF, RAW, video) says that it cannot be shown; use **Open file**.
+
+Only files that are in the index can be shown, and links or junctions put in their place are not followed. It is on
+by default. Because the service reads as `LocalSystem`, anyone on this computer who can open the page can then read
+whole indexed files, even those Windows would not let them open. Turn it off on the Settings page (*Search* settings,
+*File preview*) or with `preview_enabled = false` in `config.toml`.
+
 Punctuation in a word is part of the search: `kyo)` finds only text that has those four characters, and `c++` does
 not find every `c`. (The word index itself throws punctuation away, so what it finds for such a word is checked
 against the stored text.) To search for a `*` or `?` itself, tick Use RegEx and write `\*` or `\?`.

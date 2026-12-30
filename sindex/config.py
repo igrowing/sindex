@@ -112,6 +112,8 @@ class Config:
     search_complete_after_s: float = 1.0
     # files per page of the search results; 0 = all the results on one page
     results_per_page: int = 50
+    # the search page can show a file's content; whoever opens the page can then read whole indexed files
+    preview_enabled: bool = True
     # [storage]
     db_dir: str = ""  # where index.db lives; empty = the data directory
 
@@ -204,6 +206,7 @@ SPECS: dict[str, Spec] = {
     "usn_poll_seconds": Spec(int, 5, 86_400), "rescan_hours": Spec(int, 1, 8760),
     "search_complete_after_s": Spec(float, 0.5, 60, zero_ok=True),
     "results_per_page": Spec(int, 1, 10_000, zero_ok=True),
+    "preview_enabled": Spec(bool),
 }
 
 
@@ -436,6 +439,9 @@ token = {token}
 search_complete_after_s = {search_complete_after_s}
 # Files per page of the search results. 0 = all the results on one page.
 results_per_page = {results_per_page}
+# Show the content of a found file in the web page (text, images, audio, PDF). The service reads files as
+# LocalSystem, so anyone on this computer who can open the page can then read whole indexed files. false = off.
+preview_enabled = {preview_enabled}
 """
 
 

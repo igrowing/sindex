@@ -20,6 +20,7 @@ from . import db, textnorm
 HIT_LIMIT = 2000  # chunk hits considered per query; results are grouped per file
 PROGRESS_EVERY_S = 0.5  # how often a search that reads text hands what it found so far to its `progress` callback
 SNIPPET_TOKENS = 24
+MAX_MARKS = 2000  # highlighted places in one part of a preview
 # the choices of the "Sort by" menu; "relevance" is the order of the search itself
 SORTS = ("relevance", "path_asc", "path_desc", "name_asc", "name_desc", "size_asc", "size_desc",
          "date_asc", "date_desc")
@@ -35,6 +36,10 @@ REGEX_CHUNK_TIMEOUT_S = 1.0
 
 _TERM = regex.compile(r'(-?)"([^"]*)"(\*?)|(\S+)')
 _WORDISH = regex.compile(r"\w")
+_CLUSTER = regex.compile(r"\X")  # a letter with the marks that belong to it
+_LATIN = regex.compile(r"\p{Latin}")
+_compile = regex.compile
+_IGNORE_CASE = regex.IGNORECASE
 
 
 def _phrase(text: str, *, prefix: bool) -> str | None:
@@ -407,6 +412,95 @@ class _ChunkMatcher:
         except TimeoutError:
             return text[:2 * SNIPPET_CHARS]  # the hit was found; only its highlighting was too slow
         return ("…" if lo else "") + window + ("…" if hi < len(text) else "")
+
+
+def _comparable(text: str, *, plain: bool) -> str:
+    """`text` as a term pattern is compared with it: folded as stored text is, and with `plain` also without the
+    accents of Latin letters, which the word index ignores."""
+    text = textnorm.fold(text)
+    if not plain or text.isascii():
+        return text
+    decomposed = unicodedata.normalize("NFD", text)
+    if not _LATIN.match(decomposed):
+        return text
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def _comparable_with_offsets(text: str, *, plain: bool) -> tuple[str, list[int] | None]:
+    """_comparable() of a whole text, with the position in `text` of every character of the result (and one past
+    the end), so that a match can be marked in the text as it was written. None: the positions are the same."""
+    if text.isascii():
+        return textnorm.fold(text), None  # only replaces control characters, one for one
+    out: list[str] = []
+    offsets: list[int] = []
+    for m in _CLUSTER.finditer(text):
+        piece = _comparable(m.group(), plain=plain)
+        out.append(piece)
+        offsets.extend([m.start()] * len(piece))
+    offsets.append(len(text))
+    return "".join(out), offsets
+
+
+def highlight_spans(text: str, query: str, *, regex: bool = False,
+                    case_sensitive: bool = False) -> list[tuple[int, int]]:
+    """(start, end) of the places in `text` (as read from the file) that the search words of `query` match, in
+    order and without overlaps. Excluded words are not marked. ValueError: a bad regular expression."""
+    wanted: list[tuple[Any, bool]] = []  # (pattern, compare without accents)
+    if regex:
+        wanted.append((_user_regex(query, case_sensitive=case_sensitive, multiline=True), False))
+    else:
+        flags = 0 if case_sensitive else _IGNORE_CASE
+        for group in _parse(query)[0]:
+            for term, _ in group:
+                # as the search does: accents count only where the stored text itself is checked
+                plain = not (case_sensitive or _is_wild(term) or _has_punctuation(term))
+                wanted.append((_compile(_term_pattern(_comparable(term, plain=plain)), flags), plain))
+    prepared: dict[bool, tuple[str, list[int] | None]] = {}
+    spans: list[tuple[int, int]] = []
+    for pattern, plain in wanted:
+        if plain not in prepared:
+            prepared[plain] = _comparable_with_offsets(text, plain=plain)
+        compared, offsets = prepared[plain]
+        try:
+            matches = pattern.finditer(compared, timeout=REGEX_CHUNK_TIMEOUT_S, concurrent=True)
+            for m in itertools.islice(matches, MAX_MARKS):
+                start, end = m.span()
+                if start == end:
+                    continue
+                if offsets is not None:
+                    # the end of the last matched letter includes the marks that follow it
+                    last = offsets[end - 1]
+                    start, end = offsets[start], next(o for o in offsets[end:] if o > last)
+                spans.append((start, end))
+        except TimeoutError:
+            break  # a slow pattern only costs the preview its highlighting
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged[:MAX_MARKS]
+
+
+def first_term(query: str) -> str:
+    """The first searched word or phrase of `query`, "" for none: what a PDF viewer is asked to look for."""
+    groups = _parse(query)[0]
+    return groups[0][0][0] if groups else ""
+
+
+def file_path(conn: sqlite3.Connection, file_id: int) -> str | None:
+    """The path of an indexed file; None when the index has no file of this number."""
+    row = conn.execute("SELECT d.path, f.name FROM files f JOIN dirs d ON d.id = f.dir_id WHERE f.id = ?",
+                       (file_id,)).fetchone()
+    return os.path.join(row[0], row[1]) if row else None
+
+
+def listed_path(conn: sqlite3.Connection, dir_id: int, name: str) -> str | None:
+    """The path of a file listed by name alone; None when the index lists no such file."""
+    row = conn.execute("SELECT d.path, n.name FROM names n JOIN dirs d ON d.id = n.dir_id "
+                       "WHERE n.dir_id = ? AND n.name = ?", (dir_id, name)).fetchone()
+    return os.path.join(row[0], row[1]) if row else None
 
 
 def snippet_html(raw: str) -> str:
@@ -847,7 +941,8 @@ def present(conn: sqlite3.Connection, found: Found, *, sort: str = "relevance", 
             if (row := listed.get(fid)) is not None:
                 folder, name, size, mtime = row
                 results.append({"path": os.path.join(folder, name), "dir": folder, "name": name, "size": size,
-                                "mtime": None if mtime is None else mtime / 1e9, "status": db.NAME_ONLY,
+                                "id": None, "dir_id": fid.dir_id, "mtime": None if mtime is None else mtime / 1e9,
+                                "status": db.NAME_ONLY,
                                 "hits": 0, "snippet": "", "media": None})
             continue
         f = conn.execute(
@@ -869,7 +964,7 @@ def present(conn: sqlite3.Connection, found: Found, *, sort: str = "relevance", 
                 row = (matcher.snippet(row[0]),) if row and matcher else None
             snippet = snippet_html(row[0]) if row else ""
         results.append({
-            "path": os.path.join(f[0], f[1]), "dir": f[0], "name": f[1], "size": f[2],
+            "path": os.path.join(f[0], f[1]), "dir": f[0], "name": f[1], "size": f[2], "id": fid, "dir_id": None,
             "mtime": f[3] / 1e9, "status": f[4], "hits": found.hits.get(fid, 0),
             "snippet": snippet,
             "media": {"kind": f[5], "width": f[6], "height": f[7], "duration_s": f[8], "taken_at": f[9],

@@ -17,5 +17,12 @@ def test_every_element_the_page_script_looks_up_exists():
     assert asked - html_ids == set()
 
 
+def test_preview_is_one_button_with_a_box_and_a_pane_not_a_button_per_file():
+    page = _page()
+    assert "data-preview" not in page and "<dialog" not in page
+    assert re.search(r'id="exportBtn"[\s\S]*?id="previewBtn"[\s\S]*?<input type="checkbox" id="previewOn"', page)
+    assert not re.search(r'id="previewOn"[^>]*\bchecked\b', page)
+
+
 def test_the_page_has_no_show_only_extension_menu():
     assert not re.search(r"onlyMenu|onlyPanel|only_ext|Show only files", _page())

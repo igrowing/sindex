@@ -7,6 +7,18 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<aside id="preview" aria-labelledby="previewName" hidden>
+  <div class="pvhead">
+    <span id="previewName"></span>
+    <button type="button" class="plain" id="previewOpen" hidden>Open file</button>
+  </div>
+  <div id="previewBody"></div>
+  <div class="pvfoot" id="previewPages" hidden>
+    <button type="button" class="plain" id="previewPrev">&larr; Previous part</button>
+    <span id="previewPageNo"></span>
+    <button type="button" class="plain" id="previewNext">Next part &rarr;</button>
+  </div>
+</aside>
 <main>
   <a class="gear" href="/settings" title="Settings">&#9881; Settings</a>
   <details id="statusBox">
@@ -85,8 +97,12 @@
 
   <div class="resultbar">
     <div id="summary"></div>
-    <button type="button" class="plain export" id="exportBtn" disabled
-      title="Save all the files of this search (every page, in the sort order and with the extension filters shown) as a CSV file: path, file name, size, date and time, text found. Available when the search has results.">Export to CSV</button>
+    <div class="resultactions">
+      <button type="button" class="plain export" id="exportBtn" disabled
+        title="Save all the files of this search (every page, in the sort order and with the extension filters shown) as a CSV file: path, file name, size, date and time, text found. Available when the search has results.">Export to CSV</button>
+      <button type="button" class="plain previewbtn" id="previewBtn" aria-pressed="false" hidden
+        title="Show a pane on the right; click a result to see the file in it."><input type="checkbox" id="previewOn" tabindex="-1" aria-hidden="true"> Preview</button>
+    </div>
   </div>
   <div id="exportErr" class="exporterr" role="alert" hidden>
     <span id="exportErrText"></span>
@@ -102,6 +118,7 @@
 const TOKEN = {{TOKEN}};
 const $ = (id) => document.getElementById(id);
 const PAGE = {{PAGE_SIZE}};  // files per page; 0 = all the results on one page
+const PREVIEW = {{PREVIEW}};  // whether the settings let the page show a file's content
 const COMPLETE_AFTER = {{COMPLETE_AFTER}};  // seconds without typing before the search starts by itself; 0 = Enter only
 const TAB = Math.random().toString(36).slice(2, 12);  // lets the server stop this tab's superseded searches
 let offset = 0;
@@ -204,6 +221,7 @@ function clearResults() {
   $("results").innerHTML = ""; $("summary").textContent = ""; $("pager").innerHTML = ""; lastTotal = 0; shown = "";
   $("sortBox").hidden = true; $("extBar").hidden = true; clearExtSelection();
   hideExportError(); syncExport();
+  emptyPreview();
 }
 function setBusy(on) { $("progress").hidden = !on; syncExport(); }
 function syncExport() { $("exportBtn").disabled = exporting || !lastTotal || inflight !== null || job; }
@@ -316,7 +334,91 @@ function renderResults(res) {
     b.onclick = () => openPath(res.results[+b.dataset.open].path, "file"));
   $("results").querySelectorAll("[data-open-dir]").forEach(b =>
     b.onclick = () => openPath(res.results[+b.dataset.openDir].path, "folder"));
+  $("results").querySelectorAll("li.hit").forEach((card, i) => {
+    const result = res.results[i];
+    card.dataset.path = result.path;
+    card.tabIndex = $("previewOn").checked ? 0 : -1;
+    // the card's own buttons do their own thing, and selecting its text is not a click on it
+    card.onclick = (e) => { if (!e.target.closest("button") && !String(getSelection())) showPreview(result); };
+    card.onkeydown = (e) => { if (e.key === "Enter" && e.target === card) showPreview(result); };
+  });
+  markPreviewed();
 }
+
+// One file at a time, in the pane; emptying it stops audio and frees the memory.
+let previewSeq = 0, previewed = null, previewPart = 0;
+function previewMessage(text) {
+  const p = document.createElement("p"); p.className = "pvmsg"; p.textContent = text;
+  $("previewBody").replaceChildren(p);
+}
+function emptyPreview() {
+  previewSeq++; previewed = null;
+  $("previewName").textContent = "";
+  $("previewOpen").hidden = true; $("previewPages").hidden = true;
+  previewMessage("Click a result to see the file here.");
+  markPreviewed();
+}
+// the card whose file the pane shows, also after the list is drawn again
+function markPreviewed() {
+  for (const card of $("results").querySelectorAll("li.hit"))
+    card.classList.toggle("sel", card.dataset.path === previewed?.result.path);
+}
+function showPreview(result) {
+  if (!$("previewOn").checked) return;
+  previewed = { result, words: lastParams };
+  $("previewName").textContent = result.path;
+  $("previewOpen").hidden = false;
+  markPreviewed();
+  loadPreview(null);
+}
+function setPreview(on) {
+  $("previewOn").checked = on;
+  $("previewBtn").setAttribute("aria-pressed", String(on));
+  $("preview").hidden = !on;
+  document.body.classList.toggle("previewing", on);
+  for (const card of $("results").querySelectorAll("li.hit")) card.tabIndex = on ? 0 : -1;
+  emptyPreview();
+  renderPager(lastTotal);  // the list is narrower or wider now
+}
+// part: of a long text, counted from 0; null = the first part with a hit
+async function loadPreview(part) {
+  const mine = ++previewSeq, { result, words } = previewed;
+  const q = new URLSearchParams(result.id === null ? { dir: result.dir_id, name: result.name } : { id: result.id });
+  for (const k of ["query", "regex", "case", "names_only"]) if (words.get(k)) q.set(k, words.get(k));
+  if (part !== null) q.set("page", part);
+  $("previewPages").hidden = true;
+  previewMessage("Loading…");
+  const data = await fetch("/api/preview?" + q, { headers: { "X-Sindex-Token": TOKEN } })
+    .then(r => r.json()).catch(e => ({ error: String(e) }));
+  if (mine !== previewSeq) return;  // closed, or another file was picked meanwhile
+  const body = $("previewBody");
+  if (data.error || data.message) return previewMessage(data.error || data.message);
+  if (data.kind === "text") {
+    const pre = document.createElement("pre");
+    pre.innerHTML = data.html;  // escaped by the server, which adds only the <mark>s
+    body.replaceChildren(pre);
+    previewPart = data.page;
+    $("previewPages").hidden = data.page === 0 && !data.has_more;
+    $("previewPageNo").textContent = `Part ${data.page + 1}`;
+    $("previewPrev").disabled = data.page === 0;
+    $("previewNext").disabled = !data.has_more;
+    body.scrollTop = 0;
+    pre.querySelector("mark")?.scrollIntoView({ block: "center" });
+    return;
+  }
+  const el = document.createElement(data.kind === "image" ? "img" : data.kind === "audio" ? "audio" : "iframe");
+  el.onerror = () => previewMessage("The browser cannot show this file. Use “Open file”.");
+  if (data.kind === "image") el.alt = result.name;
+  if (data.kind === "audio") el.controls = true;
+  if (data.kind === "pdf") el.title = result.name;
+  el.src = data.url + (data.kind === "pdf" && data.search ? "#search=" + encodeURIComponent(data.search) : "");
+  body.replaceChildren(el);
+}
+$("previewOpen").onclick = () => openPath(previewed.result.path, "file");
+$("previewBtn").onclick = () => setPreview(!$("previewOn").checked);
+$("previewBtn").hidden = !PREVIEW;
+$("previewPrev").onclick = () => loadPreview(previewPart - 1);
+$("previewNext").onclick = () => loadPreview(previewPart + 1);
 // Export every file of the search on the page (not just the page shown) as a CSV file. The browser does the
 // saving, as for any download: one that is set to ask where to save shows its Save dialog (name and folder), the
 // others put sindex-<search words>-DATE.csv in the Downloads folder. Writing the file from the page (the File System
@@ -485,6 +587,7 @@ $("reindexBtn").onclick = async () => {
   $("reindexPath").value = "";
 };
 
+setPreview(false);  // also when the browser restored a ticked box after a reload
 const init = new URLSearchParams(location.search);
 for (const k of ["query", "path", "ext", "after", "before", ...MEDIA_KEYS]) if (init.get(k)) $(k).value = init.get(k);
 $("names").checked = init.get("names") === "1" && init.get("names_only") !== "1";

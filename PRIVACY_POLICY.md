@@ -1,6 +1,6 @@
 # Privacy Policy — sindex
 
-**Last updated: September 25, 2026**
+**Last updated: December 30, 2026**
 
 sindex is an open-source Windows service that indexes the text content of
 local files and lets you search it from a local web page. It is developed by
@@ -101,6 +101,12 @@ Nothing is stored outside the data folder.
 The web UI and the `sindex search` command query the index and display file
 paths and short text excerpts (snippets) from matching files. The web UI
 loads no external scripts, fonts, or images.
+
+With **File preview** (on by default) the web page can also show the whole content of an indexed file: text,
+images, audio and PDF. The files are read when you ask; nothing extra is stored. The preview needs the token, but the
+search page itself carries it, so **anyone on the same computer who can open the page can read whole indexed files**,
+including files that their Windows account could not open. To turn it off, clear *File preview* on the Settings page
+or set `preview_enabled = false` in `config.toml`.
 
 Pause, resume, and reindex actions require the token stored in
 `config.toml`. **Searching does not require the token**: any program or

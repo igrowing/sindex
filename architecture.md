@@ -199,6 +199,7 @@ Hard boundaries:
 | `datadir.py` | Moving the data folder (config, index, logs): `plan()` checks, `switch()` copies or adopts; run by the supervisor between two indexers. |
 | `service.py` | `Supervisor` (also applies settings and data-folder changes), `SindexService` (pywin32), install helpers, `run_core`. |
 | `web/server.py` | HTTP routes, token and Host checks, `SearchRegistry` for cancelling superseded searches, `FoundCache` that keeps a tab's finished or running search for another sort or page. |
+| `web/preview.py` | What the file preview needs besides HTTP: shown types, signed addresses, byte ranges, opening without following links, marked parts of a text file. |
 | `cli.py` | Subcommands, shortcuts, context menu, App Paths, Explorer search connector, elevation. |
 
 ---
@@ -1047,13 +1048,15 @@ flowchart TB
 | Another computer reads the index | The server listens on `127.0.0.1`. `config.check_web_host` accepts only an IPv4 loopback address: `config.load` raises `ConfigError` (the service does not start) and `WebServer.start` refuses to start on anything else or on a socket bound elsewhere. |
 | A web page in a browser reaches the server under a foreign name (DNS rebinding) | The `Host` header must be `127.0.0.1`, `localhost` or `[::1]` with the configured port. |
 | A web page or program pauses the indexer, changes settings, browses folders, reads logs or lists the folders of the index | The token (`X-Sindex-Token`, compared with `hmac.compare_digest`) on every POST, `/api/browse`, `/api/log` and `/api/usage`. Settings are validated before they are written. |
+| The file preview is used to read files the index does not hold, or is embedded in another page | A request names a file by its number in the index, never by path; a path that leads through a link or junction is refused (`preview.open_file`). `/api/preview` needs the token; `/api/file` needs a signature that only it hands out, valid for an hour and until the next restart. Only images, sound and PDF are served as files, with `nosniff` and, except PDF, a sandboxing CSP, so a hostile SVG cannot run script. |
 | Oversized or malformed requests | `MAX_BODY` bounds the body; bodies must be a JSON object; at most two fast searches run at once and stop after 30 s; one slow search runs at a time and stops 10 s after its page stops polling. |
 
 **Not protected, on purpose:**
 
 * **Other accounts on the same PC.** Loopback is open to every account (and the Windows firewall does not filter it),
   so another user, or malware running under one, can open `http://127.0.0.1:8765/` and search. The search and status
-  routes need no token.
+  routes need no token. The page carries the token, so with `preview_enabled` (the default) such a user can also read
+  whole indexed files.
 * **The files themselves.** `index.db`, `config.toml` (with the token) and the logs sit in `%ProgramData%\sindex`,
   which inherits read access for ordinary users from `%ProgramData%`. A local administrator can always read them.
 * **Results are not filtered by the caller's file permissions.** The indexer reads every account's files as SYSTEM,

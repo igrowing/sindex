@@ -14,6 +14,8 @@ import hmac
 import io
 import json
 import logging
+import os
+import secrets
 import sqlite3
 import sys
 import threading
@@ -31,8 +33,10 @@ import regex
 
 from .. import config, control, datadir, db
 from ..config import Config
-from ..search import Found, find, is_slow, present, search
+from ..extract import NotText, file_ext
+from ..search import Found, file_path, find, first_term, is_slow, listed_path, present, search
 from ..usn import fixed_drives
+from . import preview
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +71,10 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # < > : " / \ | ? *, and ^ ' ` ~ . and spaces cause trouble in shells and at the end of a name.
 _UNSAFE_NAME_CHARS = regex.compile(r"[^\p{L}\p{N}_-]+")
 EXPORT_NAME_CHARS = 40  # of the search words kept in the file name; a long name is a nuisance in a path of 260
+FILE_URL_TTL_S = 3600  # how long the address of a previewed image, sound or PDF works
+# a viewer that stops reading (paused audio) is cut off after this long; it asks for the rest with a Range request
+SEND_TIMEOUT_S = 60.0
+PREVIEW_OFF = "File preview is turned off in Settings."
 
 
 def _cell(text: str) -> str:
@@ -354,6 +362,8 @@ class _Handler(BaseHTTPRequestHandler):
             if "{{PAGE_SIZE}}" in page:
                 size = config.load(self.server.cfg.data_dir).results_per_page
                 page = page.replace("{{PAGE_SIZE}}", json.dumps(size))
+            if "{{PREVIEW}}" in page:
+                page = page.replace("{{PREVIEW}}", json.dumps(self._preview_enabled()))
             return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         if url.path == "/style.css":
             return self._send(200, (STATIC / "style.css").read_bytes(), "text/css; charset=utf-8")
@@ -372,6 +382,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._log(query)
         if url.path == "/api/search":
             return self._search(query)
+        if url.path == "/api/preview":
+            return self._preview(query)
+        if url.path == "/api/file":
+            return self._file(query)
         if url.path == "/api/export.csv":
             return self._export(query)
         if url.path == "/api/search/cancel":
@@ -463,6 +477,114 @@ class _Handler(BaseHTTPRequestHandler):
     def _token_ok(self) -> bool:
         token = self.headers.get("X-Sindex-Token", "")
         return bool(self.server.cfg.token) and hmac.compare_digest(token, self.server.cfg.token)
+
+    def _preview_enabled(self) -> bool:
+        return config.load(self.server.cfg.data_dir).preview_enabled  # as saved, no restart needed
+
+    def _indexed_path(self, q: dict) -> str | None:
+        """The path of the file that `id`, or `dir` and `name`, mean in the index. No path is taken from the
+        request. ValueError: not a number."""
+        conn = self._connect()
+        if conn is None:
+            return None
+        try:
+            if q.get("id"):
+                return file_path(conn, int(q["id"]))
+            return listed_path(conn, int(q.get("dir", "")), q.get("name", ""))
+        except OverflowError as e:  # a number beyond SQLite's 64 bits
+            raise ValueError(str(e)) from e
+        finally:
+            conn.close()
+
+    def _preview(self, q: dict) -> None:
+        """What the page needs to show one file: its kind and either a part of its text or a short-lived address."""
+        if not self._token_ok():
+            return self._json({"error": "bad token"}, 403)
+        if not self._preview_enabled():
+            return self._json({"error": PREVIEW_OFF}, 403)
+        try:
+            path = self._indexed_path(q)
+            page = int(q["page"]) if q.get("page") else None
+        except ValueError as e:
+            return self._json({"error": str(e)}, 400)
+        if path is None:
+            return self._json({"error": "This file is not in the index any more."}, 404)
+        kind = preview.kind_of(file_ext(path), self.server.cfg)
+        words = "" if q.get("names_only") == "1" else q.get("query", "")
+        regex_search = q.get("regex") == "1"
+        try:
+            if kind == "text":
+                data = preview.text_page(path, self.server.cfg, page, words, regex=regex_search,
+                                         case_sensitive=q.get("case") == "1")
+            elif kind is None:
+                data = {"message": "This type of file cannot be shown here."}
+            else:
+                preview.open_file(path).close()  # gone or unreadable: say so now, not as a broken picture
+                ref = {k: q[k] for k in ("id", "dir", "name") if q.get(k)}
+                data = {"url": preview.signed_url(self.server.url_key, ref, time.time() + FILE_URL_TTL_S),
+                        "search": "" if regex_search else first_term(words)}
+        except NotText:
+            kind, data = None, {"message": "This file is not text."}
+        except FileNotFoundError:
+            return self._json({"error": "The file is gone."}, 404)
+        except OSError as e:
+            log.debug("preview of %s failed", path, exc_info=True)
+            return self._json({"error": f"The file cannot be read: {e.strerror or e}"}, 404)
+        self._json({"kind": kind or "none", **data})
+
+    def _file(self, q: dict) -> None:
+        """The bytes of an indexed image, sound or PDF. An <img> or <audio> element cannot send the token header,
+        so the address carries a signature of its own that only _preview hands out."""
+        if not preview.signature_ok(self.server.url_key, q, time.time()):
+            return self._send(403, b"forbidden", "text/plain")
+        if not self._preview_enabled():
+            return self._send(403, PREVIEW_OFF.encode(), "text/plain")
+        try:
+            path = self._indexed_path(q)
+        except ValueError:
+            return self._send(400, b"bad file number", "text/plain")
+        if path is None:
+            return self._send(404, b"not found", "text/plain")
+        media = preview.MEDIA_TYPES.get(file_ext(path))
+        if media is None:
+            return self._send(415, b"this type of file is not served", "text/plain")
+        try:
+            f = preview.open_file(path)
+        except OSError:
+            log.debug("preview of %s failed", path, exc_info=True)
+            return self._send(404, b"not found", "text/plain")
+        with f:
+            self._stream(f, *media)
+
+    def _stream(self, f, kind: str, ctype: str) -> None:
+        size = os.fstat(f.fileno()).st_size
+        try:
+            wanted = preview.parse_range(self.headers.get("Range"), size)
+        except ValueError:
+            return self._send(416, b"", "text/plain", {"Content-Range": f"bytes */{size}"})
+        start, end = wanted or (0, size - 1)
+        self.connection.settimeout(SEND_TIMEOUT_S)
+        self.send_response(200 if wanted is None else 206)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(end - start + 1))
+        if wanted is not None:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # a file from the disk must never run script here, where the token is (an SVG opened by itself could). The
+        # PDF viewer of the browser does not start in a sandbox, and a PDF's own script cannot reach the page
+        self.send_header("Content-Security-Policy", "frame-ancestors 'self'" if kind == "pdf"
+                         else "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        self.end_headers()
+        f.seek(start)
+        left = end - start + 1
+        try:
+            while left > 0 and (block := f.read(min(preview.BLOCK_BYTES, left))):
+                self.wfile.write(block)
+                left -= len(block)
+        except TimeoutError:
+            log.debug("client %s stopped reading", self.address_string())
 
     def _browse(self, q: dict) -> None:
         # the folder names of the whole computer are not for every web page that can reach localhost
@@ -735,6 +857,7 @@ class _Server(ThreadingHTTPServer):
         self.supervisor = supervisor
         self.searches = SearchRegistry()
         self.found = FoundCache()
+        self.url_key = secrets.token_bytes(32)  # signs the addresses of previewed files; a restart voids them
         self.search_slots = threading.BoundedSemaphore(SEARCH_SLOTS)
         self.scan_slots = threading.BoundedSemaphore(SCAN_SLOTS)
         # POSTs change settings and control files; they ran one at a time before the server was threaded
