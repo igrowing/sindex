@@ -191,3 +191,13 @@ def test_settings_api_lists_the_drives_that_stand_in_for_no_roots(web):
     assert data["values"]["roots"] == []  # the file stays empty; the drives are only shown
     assert data["default_roots"] == default_roots() and data["default_roots"]
     assert set(data["unused"]) <= data["values"].keys(), "the page hides these, so they must be settings"
+
+
+def test_settings_requests_keep_their_order_when_the_clock_does_not_advance(cfg, monkeypatch):
+    # the clock of Windows moves in steps of up to 16 ms
+    monkeypatch.setattr(control.time, "time_ns", lambda: 1_000)
+    changes = [{"duty_factor": n / 10} for n in range(10)]
+    for change in changes:
+        control.request_settings(cfg, change)
+
+    assert control.take_settings_requests(cfg) == changes

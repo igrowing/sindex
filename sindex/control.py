@@ -66,7 +66,10 @@ def request_settings(cfg: Config, changes: dict) -> None:
     """Ask the supervisor to write these (already validated) settings and restart the indexer."""
     requests = cfg.data_dir / SETTINGS_DIR
     requests.mkdir(exist_ok=True)
-    name = f"{time.time_ns():020d}-{uuid.uuid4().hex}"  # requests are applied in the order they were made
+    # requests are applied in the order they were made: the clock alone cannot tell, it moves in steps of up to
+    # 16 ms on Windows, so a new request is also numbered after every one still waiting
+    newest = max((int(p.name.split("-")[0]) for p in requests.glob("*.json")), default=0)
+    name = f"{max(time.time_ns(), newest + 1):020d}-{uuid.uuid4().hex}"
     tmp = requests / f"{name}.tmp"
     tmp.write_text(json.dumps(changes), encoding="utf-8")
     os.replace(tmp, tmp.with_suffix(".json"))

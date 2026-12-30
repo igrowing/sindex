@@ -505,7 +505,6 @@ class Indexer:
     def _open_volume(self, v: Volume) -> None:
         """Connect to what tells about changes on `v`, and find out whether anything was missed since last time."""
         v.starting = False
-        v.next_poll = time.monotonic() + self.cfg.usn_poll_seconds
         try:
             if v.journal is None:
                 v.fs, v.journal = open_journal(v.letter, self.cfg.data_dir)
@@ -626,10 +625,10 @@ class Indexer:
         for v in self.volumes:
             if v.needs_scan or now < v.next_poll:
                 continue
+            v.next_poll = now + self.cfg.usn_poll_seconds
             if v.journal is None:
                 self._open_volume(v)  # it may be back
                 continue
-            v.next_poll = now + self.cfg.usn_poll_seconds
             try:
                 jid, lowest, nxt = v.journal.query()
                 if jid != v.journal_id or v.next_usn < lowest:

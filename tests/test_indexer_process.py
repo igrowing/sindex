@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 from sindex import db
+from sindex.changes import REASON_RENAME_NEW, Change
+from sindex.indexer import Indexer
+from sindex.search import search
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -104,3 +107,37 @@ def test_stdin_closed_notices_the_writer_going_away():
     finally:
         proc.kill()
     assert out.strip() == "closed"
+
+
+class _RecordingJournal:
+    """A change record that has one new entry for every run."""
+
+    def __init__(self) -> None:
+        self.position, self.next_usn, self.changes = 0, 0, []
+
+    def query(self) -> tuple[int, int, int]:
+        return 1, 0, self.position
+
+    def read(self, start_usn, journal_id, wanted):
+        self.next_usn = self.position
+        yield from self.changes
+
+    def close(self) -> None:
+        pass
+
+
+def test_changes_recorded_while_stopped_are_read_at_start(cfg, tmp_path, monkeypatch):
+    journal = _RecordingJournal()
+    monkeypatch.setattr("sindex.indexer.open_journal", lambda volume, data_dir: ("NTFS", journal))
+    root = tmp_path / "watched"
+    root.mkdir()
+    Indexer(cfg, [str(root)], until_idle=True, limits=False).run()
+
+    (root / "b.txt").write_text("cherry", encoding="utf-8")
+    journal.position = 1
+    journal.changes = [Change(str(root), "b.txt", REASON_RENAME_NEW, is_dir=False)]
+    Indexer(cfg, [str(root)], until_idle=True, limits=False).run()
+
+    conn = db.connect(cfg.db_path, readonly=True)
+    assert [r["name"] for r in search(conn, "cherry")["results"]] == ["b.txt"]
+    conn.close()

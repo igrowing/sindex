@@ -99,7 +99,8 @@ def test_a_new_rule_removes_what_was_indexed_before_and_only_rescans_when_rules_
     cfg.exclude_globs = []  # start from no rules, so the change below is the only thing that removes files
     assert len(index(cfg, tree)) == 5
 
-    cfg.exclude_globs = ["*\\Private\\*"]
+    # anchored in the tree: the temporary folders of macOS are below /private, which "*\\Private\\*" also matches
+    cfg.exclude_globs = [os.path.join(str(tree), "Private", "*")]
     cfg.exclude_extensions = ["log"]
     with caplog.at_level(logging.INFO, logger="sindex.indexer"):
         assert index(cfg, tree) == {"plan.txt", "secret-note.txt", "config.txt"}

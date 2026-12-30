@@ -153,7 +153,9 @@ def test_a_runaway_regex_is_stopped_with_a_message(runaway):
     assert time.monotonic() - started < 10
 
 
-def test_a_runaway_regex_does_not_freeze_the_other_threads(runaway):
+def test_a_runaway_regex_does_not_freeze_the_other_threads(runaway, monkeypatch):
+    # long enough for many ticks even where a busy machine wakes this thread late
+    monkeypatch.setattr("sindex.search.REGEX_PATH_TIMEOUT_S", 2.0)
     # the stdlib re kept the GIL for the whole match, so no other thread ran; here this one must keep ticking
     done = threading.Event()
     threading.Thread(target=lambda: (_error(runaway, RUNAWAY, names=True, regex=True), done.set()),
