@@ -6,6 +6,7 @@ from pypdf.errors import DependencyError
 
 from sindex.extract import ExtractError, NotText, extract
 from sindex.extract.text import detect_encoding
+from sindex.extract.video_meta import _gps
 
 from .conftest import (
     FIXTURES,
@@ -398,6 +399,18 @@ def test_video_gps_from_quicktime_xyz_atom(ctx):
     list(extract(str(FIXTURES / "sample_gps.mov"), "video", ctx))
     assert ctx.media.lat == pytest.approx(40.6892, abs=1e-4)
     assert ctx.media.lon == pytest.approx(-74.0445, abs=1e-4)
+
+
+@pytest.mark.parametrize(("xyz", "location", "expected"), [
+    ("+40.6892-074.0445/", None, (40.6892, -74.0445)),
+    # MediaInfo 26 (pymediainfo 8) reports the same atom as degrees and hemisphere letters.
+    (None, "40.6892\u00b0N 74.0445\u00b0W", (40.6892, -74.0445)),
+    (None, "33.9\u00b0S 151.2\u00b0E 12.5m", (-33.9, 151.2)),
+    (None, "Central Park", (None, None)),
+    (None, None, (None, None)),
+])
+def test_video_gps_formats_of_old_and_new_mediainfo(xyz, location, expected):
+    assert _gps(xyz, location) == expected
 
 
 def test_video_uses_the_capped_parse_speed(ctx, monkeypatch):

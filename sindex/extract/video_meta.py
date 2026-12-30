@@ -20,6 +20,9 @@ PARSE_SPEED = 0.3
 
 # QuickTime ©xyz / ISO 6709: "+40.6892-074.0445/" (lat, lon, optional altitude, trailing slash).
 _ISO6709 = regex.compile(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)")
+# MediaInfo 26 (pymediainfo 8) reports that atom as "40.6892\u00b0N 74.0445\u00b0W 12.5m" under recorded_location.
+# Older libraries, such as those of Linux distributions, still report it verbatim as xyz.
+_HEMISPHERES = regex.compile(r"^(\d+(?:\.\d+)?)\u00b0([NS]) (\d+(?:\.\d+)?)\u00b0([EW])")
 
 _missing_library_logged = False
 
@@ -35,13 +38,13 @@ def _taken_at(value: str | None) -> str | None:
     return f"{y}-{mo}-{d}T{h}:{mi}:{s}"
 
 
-def _gps(xyz: str | None) -> tuple[float | None, float | None]:
-    if not xyz:
-        return None, None
-    m = _ISO6709.match(xyz.strip())
-    if not m:
-        return None, None
-    return float(m.group(1)), float(m.group(2))
+def _gps(xyz: str | None, location: str | None) -> tuple[float | None, float | None]:
+    if xyz and (m := _ISO6709.match(xyz.strip())):
+        return float(m.group(1)), float(m.group(2))
+    if location and (m := _HEMISPHERES.match(location.strip())):
+        lat, ns, lon, ew = m.groups()
+        return (-float(lat) if ns == "S" else float(lat)), (-float(lon) if ew == "W" else float(lon))
+    return None, None
 
 
 def extract(f, ctx: Context) -> Iterator[str]:
@@ -73,7 +76,7 @@ def extract(f, ctx: Context) -> Iterator[str]:
     codec = (video.codec_id or video.format) if video else None
     taken_at = _taken_at(general.encoded_date or general.recorded_date or general.tagged_date)
     camera = general.performer or None
-    lat, lon = _gps(general.xyz)
+    lat, lon = _gps(general.xyz, general.recorded_location)
 
     ctx.media = MediaFields(kind="video", width=width, height=height, duration_s=duration_s,
                              taken_at=taken_at, camera=camera, lat=lat, lon=lon, codec=codec)
