@@ -203,9 +203,12 @@ service runs in Windows' isolated session 0, where the request fails with a mess
 Tick **Preview** (next to *Export to CSV*) and a pane opens on the right; click a result to see its file there:
 
 - **Text, code and markdown** as written, with the search words marked and the view at the first one. A long file is
-  shown in parts of 200,000 characters. A file that only the case, wildcard or RegEx rules tell apart is marked by
+  shown in parts of 200,000 characters. *Previous* and *Next* jump from match to match, across parts too. A file that only the case, wildcard or RegEx rules tell apart is marked by
   those same rules; excluded words are not marked.
-- **Images** (jpg, png, gif, webp, avif, bmp, svg), **audio** (mp3, wav, ogg, opus, m4a, aac, flac) and **PDF** in the
+- **PDF** with its page layout (by [PDF.js](THIRD_PARTY_NOTICES.md), which sindex serves itself), the search words
+  marked and *Previous* / *Next* between them. PDF.js finds words anywhere, also inside a word, and marks nothing
+  for a RegEx search. Links in a PDF are not active.
+- **Images** (jpg, png, gif, webp, avif, bmp, svg) and **audio** (mp3, wav, ogg, opus, m4a, aac, flac) in the
   browser's own viewers. Sound files have no readable content for sindex, so they are found only when
   `index_all_names` is on.
 - Anything else (Office documents, HEIC, TIFF, RAW, video) says that it cannot be shown; use **Open file**.

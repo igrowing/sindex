@@ -34,7 +34,7 @@ import regex
 from .. import config, control, datadir, db
 from ..config import Config
 from ..extract import NotText, file_ext
-from ..search import Found, file_path, find, first_term, is_slow, listed_path, present, search
+from ..search import Found, file_path, find, is_slow, listed_path, present, search
 from ..usn import fixed_drives
 from . import preview
 
@@ -75,6 +75,9 @@ FILE_URL_TTL_S = 3600  # how long the address of a previewed image, sound or PDF
 # a viewer that stops reading (paused audio) is cut off after this long; it asks for the rest with a Range request
 SEND_TIMEOUT_S = 60.0
 PREVIEW_OFF = "File preview is turned off in Settings."
+# 'wasm-unsafe-eval' and the blob:/data: sources are for the PDF viewer (image decoders, pictures, fonts in a PDF)
+PAGE_CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' "
+            "'wasm-unsafe-eval'; img-src 'self' blob: data:; font-src 'self' data:")
 
 
 def _cell(text: str) -> str:
@@ -329,8 +332,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'")
+        self.send_header("Content-Security-Policy", PAGE_CSP)
         self.end_headers()
         self.wfile.write(body)
 
@@ -367,6 +369,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         if url.path == "/style.css":
             return self._send(200, (STATIC / "style.css").read_bytes(), "text/css; charset=utf-8")
+        if url.path.startswith("/pdfjs/"):
+            found = preview.asset(url.path)
+            if found is None:
+                return self._send(404, b"not found", "text/plain")
+            return self._send(200, found[0].read_bytes(), found[1])
         if url.path == "/api/settings":
             data = config.public_settings(config.load(self.server.cfg.data_dir))
             # what the indexer takes for roots while none are set (Indexer.__init__); only shown, never saved
@@ -521,8 +528,7 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 preview.open_file(path).close()  # gone or unreadable: say so now, not as a broken picture
                 ref = {k: q[k] for k in ("id", "dir", "name") if q.get(k)}
-                data = {"url": preview.signed_url(self.server.url_key, ref, time.time() + FILE_URL_TTL_S),
-                        "search": "" if regex_search else first_term(words)}
+                data = {"url": preview.signed_url(self.server.url_key, ref, time.time() + FILE_URL_TTL_S)}
         except NotText:
             kind, data = None, {"message": "This file is not text."}
         except FileNotFoundError:
@@ -554,9 +560,9 @@ class _Handler(BaseHTTPRequestHandler):
             log.debug("preview of %s failed", path, exc_info=True)
             return self._send(404, b"not found", "text/plain")
         with f:
-            self._stream(f, *media)
+            self._stream(f, media[1])
 
-    def _stream(self, f, kind: str, ctype: str) -> None:
+    def _stream(self, f, ctype: str) -> None:
         size = os.fstat(f.fileno()).st_size
         try:
             wanted = preview.parse_range(self.headers.get("Range"), size)
@@ -572,10 +578,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        # a file from the disk must never run script here, where the token is (an SVG opened by itself could). The
-        # PDF viewer of the browser does not start in a sandbox, and a PDF's own script cannot reach the page
-        self.send_header("Content-Security-Policy", "frame-ancestors 'self'" if kind == "pdf"
-                         else "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        # a file from the disk must never run script here, where the token is (an SVG opened by itself could)
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
         self.end_headers()
         f.seek(start)
         left = end - start + 1

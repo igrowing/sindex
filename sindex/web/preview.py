@@ -7,8 +7,10 @@ import hashlib
 import hmac
 import html
 import os
+import re
 import sys
 import threading
+from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import urlencode
 
@@ -32,6 +34,25 @@ MEDIA_TYPES = {
     "aac": ("audio", "audio/aac"), "flac": ("audio", "audio/flac"),
     "pdf": ("pdf", "application/pdf"),
 }
+
+
+# the PDF viewer that comes with sindex (PDF.js, see THIRD_PARTY_NOTICES.md). A name cannot hold a path separator or
+# start with a dot, so no address leads out of the folder
+_ASSET = re.compile(r"/pdfjs/((?:(?:cmaps|standard_fonts|iccs|wasm)/)?[A-Za-z0-9_][A-Za-z0-9_.-]*)")
+_ASSET_TYPES = {".mjs": "text/javascript; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8", ".wasm": "application/wasm"}
+STATIC = Path(__file__).with_name("static")
+
+
+def asset(url_path: str) -> tuple[Path, str] | None:
+    """(file, Content-Type) of a file of the PDF viewer; None when the address names none."""
+    m = _ASSET.fullmatch(url_path)
+    if m is None:
+        return None
+    path = STATIC / "pdfjs" / m[1]
+    if not path.is_file():
+        return None
+    return path, _ASSET_TYPES.get(path.suffix, "application/octet-stream")
 
 
 def kind_of(ext: str, cfg: Config) -> str | None:

@@ -148,6 +148,7 @@ licenses.
 | [pypdf](https://pypi.org/project/pypdf/) | BSD 3-Clause | Extract text from PDF files |
 | [pycryptodome](https://pypi.org/project/pycryptodome/) | BSD 2-Clause / Public Domain | Open AES-encrypted PDFs that need no password (installed via `pypdf[cryptodome]`) |
 | [pywin32](https://pypi.org/project/pywin32/) | PSF License | Windows service and Windows API access |
+| [PDF.js](https://mozilla.github.io/pdf.js/) | Apache 2.0 (see `THIRD_PARTY_NOTICES.md`) | Show PDF files in the file preview; runs in your browser, served by sindex itself |
 
 Development-only tools (`pytest`, `ruff`) are not part of an installed
 service.

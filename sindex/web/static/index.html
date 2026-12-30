@@ -10,9 +10,18 @@
 <aside id="preview" aria-labelledby="previewName" hidden>
   <div class="pvhead">
     <span id="previewName"></span>
-    <button type="button" class="plain" id="previewOpen" hidden>Open file</button>
+    <span id="previewHits" class="pvhits" hidden>
+      <span id="previewCount" aria-live="polite"></span>
+      <button type="button" class="plain" id="hitPrev" title="Previous match">&uarr; Previous</button>
+      <button type="button" class="plain" id="hitNext" title="Next match">&darr; Next</button>
+    </span>
   </div>
   <div id="previewBody"></div>
+  <div class="pvfoot" id="pdfBar" hidden>
+    <button type="button" class="plain" id="zoomOut" title="Zoom out">&minus;</button>
+    <span id="pdfPage"></span>
+    <button type="button" class="plain" id="zoomIn" title="Zoom in">+</button>
+  </div>
   <div class="pvfoot" id="previewPages" hidden>
     <button type="button" class="plain" id="previewPrev">&larr; Previous part</button>
     <span id="previewPageNo"></span>
@@ -228,16 +237,21 @@ function syncExport() { $("exportBtn").disabled = exporting || !lastTotal || inf
 
 // A `*` or `?` at the start or inside a word: the word index cannot answer it, the server reads all the text.
 // The same rule as search._parse: a trailing star or question mark changes nothing.
-function hasWildcards(text) {
+function queryTerms(text) {
+  const terms = [];
   for (const m of text.matchAll(/(-?)"([^"]*)"(\*?)|(\S+)/g)) {
-    let term;
+    let term, excluded = m[1] === "-";
     if (m[4] === undefined) term = m[2].replace(/^[*?]+|[*?]+$/g, "");
     else if (m[4] === "OR") continue;
-    else term = (m[4].length > 1 && m[4].startsWith("-") ? m[4].slice(1) : m[4]).replace(/[*?]+$/, "");
-    if (/[*?]/.test(term) && /[\p{L}\p{N}_]/u.test(term)) return true;
+    else {
+      excluded = m[4].length > 1 && m[4].startsWith("-");
+      term = (excluded ? m[4].slice(1) : m[4]).replace(/[*?]+$/, "");
+    }
+    if (/[\p{L}\p{N}_]/u.test(term)) terms.push({ term, excluded });
   }
-  return false;
+  return terms;
 }
+const hasWildcards = (text) => queryTerms(text).some(t => /[*?]/.test(t.term));
 // Says at once, under the search box, what makes this search slow (search.is_slow on the server).
 function updateSlowNote() {
   const why = [];
@@ -346,15 +360,16 @@ function renderResults(res) {
 }
 
 // One file at a time, in the pane; emptying it stops audio and frees the memory.
-let previewSeq = 0, previewed = null, previewPart = 0;
+let previewSeq = 0, previewed = null, previewPart = 0, previewMore = false, hit = 0;
 function previewMessage(text) {
   const p = document.createElement("p"); p.className = "pvmsg"; p.textContent = text;
   $("previewBody").replaceChildren(p);
 }
 function emptyPreview() {
   previewSeq++; previewed = null;
+  closePdf();
   $("previewName").textContent = "";
-  $("previewOpen").hidden = true; $("previewPages").hidden = true;
+  $("previewPages").hidden = true; $("previewHits").hidden = true;
   previewMessage("Click a result to see the file here.");
   markPreviewed();
 }
@@ -367,7 +382,6 @@ function showPreview(result) {
   if (!$("previewOn").checked) return;
   previewed = { result, words: lastParams };
   $("previewName").textContent = result.path;
-  $("previewOpen").hidden = false;
   markPreviewed();
   loadPreview(null);
 }
@@ -380,43 +394,161 @@ function setPreview(on) {
   emptyPreview();
   renderPager(lastTotal);  // the list is narrower or wider now
 }
+const previewMarks = () => $("previewBody").querySelectorAll("pre mark");
+// Make match `n` of the part shown the current one and bring it into view.
+function showHit(n) {
+  const marks = previewMarks();
+  $("previewHits").hidden = !marks.length && !previewMore && !previewPart;
+  if (marks.length) {
+    hit = Math.max(0, Math.min(n, marks.length - 1));
+    for (const [i, m] of marks.entries()) m.classList.toggle("cur", i === hit);
+    marks[hit].scrollIntoView({ block: "center" });
+  }
+  const long = previewMore || previewPart > 0;  // counts are of the part shown, not of the whole file
+  $("previewCount").textContent = marks.length ? `${hit + 1} of ${marks.length}${long ? " in this part" : ""}`
+    : "No matches here";
+  $("hitPrev").disabled = previewPart === 0 && (!marks.length || hit === 0);
+  $("hitNext").disabled = !previewMore && (!marks.length || hit === marks.length - 1);
+}
+// step: 1 the next match, -1 the previous one; past the ends of a part it goes on to the next part that has one
+async function stepHit(step) {
+  const n = hit + step;
+  if (n >= 0 && n < previewMarks().length) return showHit(n);
+  const mine = ++previewSeq;
+  $("previewCount").textContent = "Searching…";
+  for (let part = previewPart + step; part >= 0; part += step) {
+    const data = await fetchPreview(part);
+    if (mine !== previewSeq) return;
+    if (data.kind !== "text" || !data.html) break;
+    if (data.html.includes("<mark>")) return showText(data, step);
+    if (step > 0 && !data.has_more) break;
+  }
+  toast("No more matches");
+  showHit(hit);
+}
+// from: -1 when coming backwards, so that the last match of the part is the current one
+function showText(data, from = 1) {
+  const body = $("previewBody"), pre = document.createElement("pre");
+  pre.innerHTML = data.html;  // escaped by the server, which adds only the <mark>s
+  body.replaceChildren(pre);
+  previewPart = data.page; previewMore = data.has_more;
+  $("previewPages").hidden = data.page === 0 && !data.has_more;
+  $("previewPageNo").textContent = `Part ${data.page + 1}`;
+  $("previewPrev").disabled = data.page === 0;
+  $("previewNext").disabled = !data.has_more;
+  body.scrollTop = 0;
+  showHit(from < 0 ? previewMarks().length - 1 : 0);
+}
 // part: of a long text, counted from 0; null = the first part with a hit
-async function loadPreview(part) {
-  const mine = ++previewSeq, { result, words } = previewed;
+function fetchPreview(part) {
+  const { result, words } = previewed;
   const q = new URLSearchParams(result.id === null ? { dir: result.dir_id, name: result.name } : { id: result.id });
   for (const k of ["query", "regex", "case", "names_only"]) if (words.get(k)) q.set(k, words.get(k));
   if (part !== null) q.set("page", part);
-  $("previewPages").hidden = true;
-  previewMessage("Loading…");
-  const data = await fetch("/api/preview?" + q, { headers: { "X-Sindex-Token": TOKEN } })
+  return fetch("/api/preview?" + q, { headers: { "X-Sindex-Token": TOKEN } })
     .then(r => r.json()).catch(e => ({ error: String(e) }));
+}
+async function loadPreview(part) {
+  const mine = ++previewSeq, { result } = previewed;
+  $("previewPages").hidden = true; $("previewHits").hidden = true;
+  closePdf();
+  previewMessage("Loading…");
+  const data = await fetchPreview(part);
   if (mine !== previewSeq) return;  // closed, or another file was picked meanwhile
-  const body = $("previewBody");
   if (data.error || data.message) return previewMessage(data.error || data.message);
-  if (data.kind === "text") {
-    const pre = document.createElement("pre");
-    pre.innerHTML = data.html;  // escaped by the server, which adds only the <mark>s
-    body.replaceChildren(pre);
-    previewPart = data.page;
-    $("previewPages").hidden = data.page === 0 && !data.has_more;
-    $("previewPageNo").textContent = `Part ${data.page + 1}`;
-    $("previewPrev").disabled = data.page === 0;
-    $("previewNext").disabled = !data.has_more;
-    body.scrollTop = 0;
-    pre.querySelector("mark")?.scrollIntoView({ block: "center" });
-    return;
+  if (data.kind === "text") return showText(data);
+  if (data.kind === "pdf") {
+    return showPdf(data, mine).catch(e => {
+      if (mine !== previewSeq) return;
+      console.error("PDF preview failed", e);
+      closePdf();
+      previewMessage("This PDF cannot be shown (" + e.message + "). Use “Open file”.");
+    });
   }
-  const el = document.createElement(data.kind === "image" ? "img" : data.kind === "audio" ? "audio" : "iframe");
+  const el = document.createElement(data.kind === "image" ? "img" : "audio");
   el.onerror = () => previewMessage("The browser cannot show this file. Use “Open file”.");
   if (data.kind === "image") el.alt = result.name;
   if (data.kind === "audio") el.controls = true;
-  if (data.kind === "pdf") el.title = result.name;
-  el.src = data.url + (data.kind === "pdf" && data.search ? "#search=" + encodeURIComponent(data.search) : "");
-  body.replaceChildren(el);
+  el.src = data.url;
+  $("previewBody").replaceChildren(el);
 }
-$("previewOpen").onclick = () => openPath(previewed.result.path, "file");
+// PDF.js, served by sindex itself; loaded when the first PDF is previewed.
+let pdfLoading = null, pdf = null;
+function loadPdfJs() {
+  pdfLoading ||= (async () => {
+    const lib = await import("/pdfjs/pdf.min.mjs");
+    lib.GlobalWorkerOptions.workerSrc = "/pdfjs/pdf.worker.min.mjs";
+    globalThis.pdfjsLib = lib;  // where the viewer module looks for it
+    const view = await import("/pdfjs/pdf_viewer.mjs");
+    const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "/pdfjs/pdf_viewer.css";
+    await new Promise((done, failed) => { css.onload = done; css.onerror = failed; document.head.append(css); });
+    return { lib, view };
+  })().catch(e => { pdfLoading = null; throw e; });
+  return pdfLoading;
+}
+function closePdf() {
+  $("pdfBar").hidden = true;
+  if (!pdf) return;
+  pdf.viewer.setDocument(null);
+  pdf.task?.destroy();
+  pdf = null;
+}
+// The words PDF.js is asked to find. It looks for plain text anywhere, so a wildcard term gives its longest piece.
+function pdfTerms(words) {
+  if (words.get("regex") || words.get("names_only")) return [];
+  return queryTerms(words.get("query") || "").filter(t => !t.excluded)
+    .map(t => t.term.split(/[*?]+/).sort((a, b) => b.length - a.length)[0]).filter(Boolean);
+}
+function findInPdf(type, previous = false) {
+  pdf.bus.dispatch("find", { source: window, type, query: pdf.terms, caseSensitive: pdf.caseSensitive,
+    entireWord: false, highlightAll: true, findPrevious: previous, matchDiacritics: false });
+}
+function showPdfCount({ current, total }, pending = false) {
+  $("previewCount").textContent = total ? `${current} of ${total}` : pending ? "Searching…" : "No matches";
+  $("hitPrev").disabled = $("hitNext").disabled = !total;
+}
+async function showPdf(data, mine) {
+  const { lib, view } = await loadPdfJs();
+  if (mine !== previewSeq) return;
+  const words = previewed.words;
+  const container = document.createElement("div"), pages = document.createElement("div");
+  container.className = "pdfscroll"; pages.className = "pdfViewer"; container.append(pages);
+  $("previewBody").replaceChildren(container);
+  const bus = new view.EventBus(), links = new view.PDFLinkService({ eventBus: bus });
+  const finder = new view.PDFFindController({ eventBus: bus, linkService: links });
+  // no annotations: a link in a PDF must not lead this page away
+  const viewer = new view.PDFViewer({ container, viewer: pages, eventBus: bus, linkService: links,
+    findController: finder, annotationMode: lib.AnnotationMode.DISABLE });
+  links.setViewer(viewer);
+  const mineOnly = (handler) => (e) => { if (mine === previewSeq) handler(e); };
+  const pageNo = (n) => { $("pdfPage").textContent = `Page ${n} of ${viewer.pagesCount}`; };
+  pdf = { viewer, bus, task: null, terms: pdfTerms(words), caseSensitive: words.get("case") === "1" };
+  bus.on("pagesinit", mineOnly(() => {
+    viewer.currentScaleValue = "page-width";
+    pageNo(1);
+    $("pdfBar").hidden = false;
+    if (!pdf.terms.length) return;
+    $("previewHits").hidden = false;
+    showPdfCount({ current: 0, total: 0 }, true);
+    findInPdf("");
+  }));
+  bus.on("pagechanging", mineOnly(e => pageNo(e.pageNumber)));
+  bus.on("updatefindmatchescount", mineOnly(e => showPdfCount(e.matchesCount)));
+  // state 3: still searching the pages
+  bus.on("updatefindcontrolstate", mineOnly(e => showPdfCount(e.matchesCount, e.state === 3)));
+  pdf.task = lib.getDocument({ url: data.url, cMapUrl: "/pdfjs/cmaps/", standardFontDataUrl: "/pdfjs/standard_fonts/",
+    wasmUrl: "/pdfjs/wasm/", iccUrl: "/pdfjs/iccs/", isEvalSupported: false });
+  const doc = await pdf.task.promise;
+  if (mine !== previewSeq) return;
+  viewer.setDocument(doc);
+  links.setDocument(doc);
+}
+$("zoomIn").onclick = () => pdf?.viewer.increaseScale();
+$("zoomOut").onclick = () => pdf?.viewer.decreaseScale();
 $("previewBtn").onclick = () => setPreview(!$("previewOn").checked);
 $("previewBtn").hidden = !PREVIEW;
+$("hitPrev").onclick = () => pdf ? findInPdf("again", true) : stepHit(-1);
+$("hitNext").onclick = () => pdf ? findInPdf("again") : stepHit(1);
 $("previewPrev").onclick = () => loadPreview(previewPart - 1);
 $("previewNext").onclick = () => loadPreview(previewPart + 1);
 // Export every file of the search on the page (not just the page shown) as a CSV file. The browser does the
@@ -522,7 +654,10 @@ function renderPager(total) {
 let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => renderPager(lastTotal), 150);
+  resizeTimer = setTimeout(() => {
+    renderPager(lastTotal);
+    if (pdf?.viewer.currentScaleValue === "page-width") pdf.viewer.currentScaleValue = "page-width";  // fit again
+  }, 150);
 });
 
 async function post(action, body) {

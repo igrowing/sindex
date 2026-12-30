@@ -111,16 +111,19 @@ body.previewing li.hit.sel { border-color: var(--accent); box-shadow: 0 0 0 1px 
   body.previewing main { margin: 0; max-width: none; padding-bottom: 52vh; }
 }
 .pvhead, .pvfoot { display: flex; gap: 8px; align-items: center; padding: 8px 12px; }
-.pvhead { border-bottom: 1px solid var(--line); }
+.pvhead { border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .pvfoot { justify-content: center; border-top: 1px solid var(--line); font-size: 13px; }
 .pvfoot[hidden] { display: none; }
-#previewName { flex: 1; font-size: 13px; word-break: break-all; }
-#previewBody { flex: 1; min-height: 0; overflow: auto; }
+#previewName { flex: 1 1 100%; font-size: 13px; word-break: break-all; }
+#previewBody { flex: 1; min-height: 0; overflow: auto; position: relative; }
 #previewBody pre { margin: 0; padding: 12px; font: 13px/1.45 Consolas, monospace; white-space: pre-wrap;
   overflow-wrap: anywhere; }
 #previewBody img { display: block; max-width: 100%; max-height: 100%; margin: auto; object-fit: contain; }
 #previewBody audio { display: block; width: calc(100% - 24px); margin: 24px 12px; }
-#previewBody iframe { display: block; width: 100%; height: 100%; border: 0; }
+.pdfscroll { position: absolute; inset: 0; overflow: auto; background: var(--bg); }  /* PDF.js wants absolute */
+.pvhits { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--muted); white-space: nowrap; }
+.pvhits[hidden] { display: none; }
+#previewBody mark.cur { outline: 2px solid var(--accent); }
 .pvmsg { padding: 0 16px; color: var(--muted); }
 #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
          padding: 6px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; }

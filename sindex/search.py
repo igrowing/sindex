@@ -483,12 +483,6 @@ def highlight_spans(text: str, query: str, *, regex: bool = False,
     return merged[:MAX_MARKS]
 
 
-def first_term(query: str) -> str:
-    """The first searched word or phrase of `query`, "" for none: what a PDF viewer is asked to look for."""
-    groups = _parse(query)[0]
-    return groups[0][0][0] if groups else ""
-
-
 def file_path(conn: sqlite3.Connection, file_id: int) -> str | None:
     """The path of an indexed file; None when the index has no file of this number."""
     row = conn.execute("SELECT d.path, f.name FROM files f JOIN dirs d ON d.id = f.dir_id WHERE f.id = ?",

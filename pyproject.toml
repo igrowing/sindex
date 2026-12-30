@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sindex"
-version = "0.3.2"
+version = "0.3.3"
 description = "Low-footprint full-text indexing service for Windows"
 requires-python = ">=3.12"
 dependencies = [
@@ -27,7 +27,7 @@ sindex = "sindex.cli:main"
 include = ["sindex*"]
 
 [tool.setuptools.package-data]
-"sindex.web" = ["static/*"]
+"sindex.web" = ["static/*", "static/pdfjs/*", "static/pdfjs/*/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

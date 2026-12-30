@@ -10,7 +10,7 @@ import pytest
 
 from sindex import config
 from sindex.indexer import Indexer
-from sindex.search import first_term, highlight_spans
+from sindex.search import highlight_spans
 from sindex.web import preview
 
 from .conftest import call, make_pdf, make_png
@@ -85,11 +85,6 @@ def test_case_and_regex_searches_mark_exactly():
     assert _marked("a12 b7", r"[ab]\d+", regex=True) == ["a12", "b7"]
     with pytest.raises(ValueError):
         highlight_spans("x", "(", regex=True)
-
-
-def test_first_term():
-    assert first_term('"two words" other') == "two words"
-    assert first_term("-only") == ""
 
 
 # -- ranges, signatures, opening ---------------------------------------
@@ -182,7 +177,7 @@ def test_media_is_served_by_a_signed_address(web, tmp_path, name, kind, ctype):
     status, body, headers = _get(web, data["url"])
     assert status == 200 and body == (root / name).read_bytes()
     assert headers["Content-Type"] == ctype and headers["X-Content-Type-Options"] == "nosniff"
-    assert ("sandbox" in headers["Content-Security-Policy"]) == (kind != "pdf")
+    assert "sandbox" in headers["Content-Security-Policy"]
 
 
 def test_ranges(web, tmp_path):
@@ -234,6 +229,23 @@ def test_binary_content_is_not_shown_as_text(web, tmp_path):
     (root / "notes.md").write_bytes(b"\x00\x01\x02" * 100)
     status, data = _preview(web, _ref(_result(web, "notes.md")))
     assert status == 200 and data["kind"] == "none" and "not text" in data["message"]
+
+
+def test_the_pdf_viewer_is_served(web):
+    for path, ctype in (("pdf.min.mjs", "text/javascript"), ("pdf.worker.min.mjs", "text/javascript"),
+                        ("pdf_viewer.mjs", "text/javascript"), ("pdf_viewer.css", "text/css"),
+                        ("wasm/openjpeg.wasm", "application/wasm"), ("cmaps/90ms-RKSJ-H.bcmap", "application/"),
+                        ("LICENSE", "application/")):
+        status, body, headers = _get(web, f"/pdfjs/{path}")
+        assert status == 200 and body and headers["Content-Type"].startswith(ctype), path
+        assert "'wasm-unsafe-eval'" in headers["Content-Security-Policy"]
+
+
+@pytest.mark.parametrize("path", ["/pdfjs/../server.py", "/pdfjs/%2e%2e/server.py", "/pdfjs/wasm/../../index.html",
+                                  "/pdfjs/wasm\\..\\x", "/pdfjs/", "/pdfjs/wasm", "/pdfjs/other/x", "/pdfjs/.x",
+                                  "/pdfjs/C:/Windows/win.ini"])
+def test_only_the_viewer_files_are_served(path):
+    assert preview.asset(path) is None
 
 
 def test_the_setting_turns_it_off(web, tmp_path):
