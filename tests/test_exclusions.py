@@ -11,47 +11,51 @@ from sindex.filters import PathFilter, compile_globs
 from sindex.indexer import Indexer
 from sindex.search import search
 
+from .conftest import local
+
 
 def test_a_pattern_without_backslash_is_about_names_and_one_with_is_about_paths():
-    names, by_name, by_path = compile_globs(["*.ENV", "secret*", "*/.ssh/*", "D:\\Private\\*", "Node_Modules", ".*"])
+    patterns = ["*.ENV", "secret*", "*/.ssh/*", local("D:\\Private\\*"), "Node_Modules", ".*"]
+    names, by_name, by_path = compile_globs(patterns)
 
     assert names == {"node_modules"}  # a plain name needs no regular expression
     assert len(by_name) == 3 and len(by_path) == 2
     assert by_name[2].match(".git") and by_name[2].match(".hidden.txt") and not by_name[2].match("a.txt")
     assert by_name[0].match("prod.env") and by_name[0].match("PROD.Env") and not by_name[0].match("env.txt")
     assert by_name[1].match("secret-notes.txt") and not by_name[1].match("my-secret.txt")
-    assert by_path[0].match("C:\\Users\\me\\.ssh\\id_rsa") and not by_path[0].match("C:\\Users\\me\\ssh\\x")
-    assert by_path[1].match("d:\\private\\a\\b.txt") and not by_path[1].match("D:\\Privates\\a.txt")
+    assert by_path[0].match(local("C:\\Users\\me\\.ssh\\id_rsa"))
+    assert not by_path[0].match(local("C:\\Users\\me\\ssh\\x"))
+    assert by_path[1].match(local("d:\\private\\a\\b.txt")) and not by_path[1].match(local("D:\\Privates\\a.txt"))
 
 
 @pytest.fixture
 def filt(cfg):
-    cfg.exclude_globs = ["*.bak", "*\\.ssh\\*", "D:\\Docs\\Private"]
+    cfg.exclude_globs = ["*.bak", local("*\\.ssh\\*"), local("D:\\Docs\\Private")]
     cfg.exclude_extensions = ["LOG", ".pem"]
-    return PathFilter(cfg, ["D:\\"])
+    return PathFilter(cfg, [local("D:\\")])
 
 
 def test_globs_skip_files_and_folders_while_walking(filt):
-    assert filt.skip_file_entry("D:\\Docs\\a.bak", "a.bak", 0)
-    assert not filt.skip_file_entry("D:\\Docs\\a.txt", "a.txt", 0)
-    assert filt.skip_dir_entry("D:\\Docs\\.ssh", ".ssh", 0)  # "*\.ssh\*" also covers the folder itself
-    assert filt.skip_dir_entry("D:\\Docs\\Private", "Private", 0)  # a pattern that names a folder exactly
-    assert not filt.skip_dir_entry("D:\\Docs\\Public", "Public", 0)
+    assert filt.skip_file_entry(local("D:\\Docs\\a.bak"), "a.bak", 0)
+    assert not filt.skip_file_entry(local("D:\\Docs\\a.txt"), "a.txt", 0)
+    assert filt.skip_dir_entry(local("D:\\Docs\\.ssh"), ".ssh", 0)  # "*\.ssh\*" also covers the folder itself
+    assert filt.skip_dir_entry(local("D:\\Docs\\Private"), "Private", 0)  # a pattern that names a folder exactly
+    assert not filt.skip_dir_entry(local("D:\\Docs\\Public"), "Public", 0)
 
 
 def test_globs_apply_to_everything_below_an_excluded_folder(filt):
-    assert filt.dir_excluded("D:\\Docs\\Private")
-    assert not filt.dir_excluded("D:\\Docs\\Public")
-    assert filt.dir_excluded("D:\\Users\\me\\.ssh\\keys")
-    assert filt.file_kind("D:\\Users\\me\\.ssh\\notes.txt") is None
-    assert filt.file_kind("D:\\Docs\\a.txt") == "text"
-    assert filt.file_kind("D:\\Docs\\a.bak") is None and filt.file_kind("D:\\Docs\\a.TXT.bak") is None
+    assert filt.dir_excluded(local("D:\\Docs\\Private"))
+    assert not filt.dir_excluded(local("D:\\Docs\\Public"))
+    assert filt.dir_excluded(local("D:\\Users\\me\\.ssh\\keys"))
+    assert filt.file_kind(local("D:\\Users\\me\\.ssh\\notes.txt")) is None
+    assert filt.file_kind(local("D:\\Docs\\a.txt")) == "text"
+    assert filt.file_kind(local("D:\\Docs\\a.bak")) is None and filt.file_kind(local("D:\\Docs\\a.TXT.bak")) is None
 
 
 def test_extensions_are_excluded_whatever_their_case_or_dot(filt):
-    assert filt.file_kind("D:\\Docs\\server.log") is None
-    assert filt.file_kind("D:\\Docs\\SERVER.LOG") is None
-    assert filt.file_kind("D:\\Docs\\notes.txt") == "text"
+    assert filt.file_kind(local("D:\\Docs\\server.log")) is None
+    assert filt.file_kind(local("D:\\Docs\\SERVER.LOG")) is None
+    assert filt.file_kind(local("D:\\Docs\\notes.txt")) == "text"
 
 
 @pytest.fixture
@@ -136,12 +140,14 @@ def test_an_interrupted_rescan_is_repeated(cfg, tree, monkeypatch):
 def test_a_wildcard_in_a_name_skips_files_and_folders_of_that_kind(cfg):
     cfg.exclude_globs = [".*", "tmp*"]
     cfg.index_hidden = True
-    filt = PathFilter(cfg, ["D:\\"])
+    filt = PathFilter(cfg, [local("D:\\")])
 
-    assert filt.skip_dir_entry("D:\\Docs\\.git", ".git", 0) and filt.skip_dir_entry("D:\\Docs\\tmp1", "tmp1", 0)
-    assert filt.skip_file_entry("D:\\Docs\\.env", ".env", 0)
-    assert filt.dir_excluded("D:\\Docs\\tmp1\\deeper") and not filt.dir_excluded("D:\\Docs\\Temp")
-    assert filt.file_kind("D:\\Docs\\.notes.txt") is None and filt.file_kind("D:\\Docs\\notes.txt") == "text"
+    assert filt.skip_dir_entry(local("D:\\Docs\\.git"), ".git", 0)
+    assert filt.skip_dir_entry(local("D:\\Docs\\tmp1"), "tmp1", 0)
+    assert filt.skip_file_entry(local("D:\\Docs\\.env"), ".env", 0)
+    assert filt.dir_excluded(local("D:\\Docs\\tmp1\\deeper")) and not filt.dir_excluded(local("D:\\Docs\\Temp"))
+    assert filt.file_kind(local("D:\\Docs\\.notes.txt")) is None
+    assert filt.file_kind(local("D:\\Docs\\notes.txt")) == "text"
 
 
 def test_wildcard_extensions_are_not_indexed(cfg, tree):

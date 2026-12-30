@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -22,8 +23,15 @@ def indexer_command(*args: str) -> list[str]:
     return [python_exe(), "-m", "sindex.indexer", *args]
 
 
+def watcher_command(*args: str) -> list[str]:
+    """Command line that starts the watcher process. Linux only, where there is no executable."""
+    return [python_exe(), "-m", "sindex.watcher", *args]
+
+
 def python_exe() -> str:
     """python.exe of this environment, even when hosted by pythonservice.exe."""
+    if os.name != "nt":
+        return sys.executable  # there is no service host that replaces it
     exe = Path(sys.executable)
     if exe.name.lower() in ("python.exe", "pythonw.exe"):
         return str(exe)

@@ -162,7 +162,7 @@ function fmtMedia(m) {
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); toast("Copied"); } catch { prompt("Copy:", text); }
 }
-// target: "file" (in its associated app) or "folder" (in Explorer, with the file selected)
+// target: "file" (in its associated app) or "folder" (in the file manager)
 async function openPath(path, target) {
   const r = await fetch("/api/open", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Sindex-Token": TOKEN },
@@ -329,7 +329,7 @@ async function runSearch({ reuse = false, keepExt = false, poll = false } = {}) 
 function renderResults(res) {
   $("results").innerHTML = res.results.map((r, i) => `
     <li class="hit">
-      <div class="where"><span class="dir">${esc(r.dir)}\\</span><span class="name">${esc(r.name)}</span></div>
+      <div class="where"><span class="dir">${esc(r.dir)}${r.dir.includes("\\") ? "\\" : "/"}</span><span class="name">${esc(r.name)}</span></div>
       <div class="snip">${r.snippet}</div>
       ${fmtMedia(r.media)}
       <div class="meta">
@@ -337,7 +337,7 @@ function renderResults(res) {
         ${r.status !== "ok" ? `<span>${esc(r.status)}</span>` : ""}
         ${r.hits === 0 && !res.negative_only ? `<span>folder or file name match</span>` : ""}
         <button class="plain" data-open="${i}" title="Open in its associated app (only while sindex runs in your own session)">Open file</button>
-        <button class="plain" data-open-dir="${i}" title="Show the file in its folder in Explorer (only while sindex runs in your own session)">Open folder</button>
+        <button class="plain" data-open-dir="${i}" title="Show the file in its folder in the file manager">Open folder</button>
         <button class="plain" data-copy="${i}" data-what="path">Copy path</button>
         <button class="plain" data-copy="${i}" data-what="dir">Copy folder</button>
       </div>
@@ -681,7 +681,10 @@ async function refreshStatus() {
     ["Working on", ix.detail || "—"],
     ["Indexer memory", ix.rss_mb !== undefined ? ix.rss_mb + " MB" : "—"],
     ["Roots", (ix.roots || []).join(", ") || "—"],
-    ["USN journal", Object.entries(ix.usn || {}).map(([k, v]) => `${k} ${v ? "on" : "rescans"}`).join(", ") || "—"],
+    ["Noticing changes", Object.entries(ix.usn || {}).map(([k, v]) => {
+      const why = (ix.usn_problem || {})[k];
+      return `${k}: ${v ? "live" : "by rescans" + (why ? ` (${why})` : "")}`;
+    }).join(", ") || "—"],
     ["Files by status", Object.entries(idx.files || {}).map(([k, v]) => `${k}: ${v.toLocaleString()}`).join(", ") || "—"],
     ["Index size", idx.db_mb !== undefined ? idx.db_mb + " MB" : "—"],
   ];

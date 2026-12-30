@@ -20,6 +20,9 @@ from pathlib import Path
 
 import regex
 
+from .paths import native
+from .platform import data_root, keep_private, system_exclude_paths, total_memory
+
 log = logging.getLogger(__name__)
 
 VERSION = importlib.metadata.version("sindex")
@@ -137,13 +140,7 @@ class Config:
         return ext in literals or (wild is not None and wild.match(ext) is not None)
 
     def builtin_exclude_paths(self) -> list[str]:
-        paths = [str(self.data_dir), str(self.db_path.parent)]
-        for var in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
-            if value := os.environ.get(var):
-                paths.append(value)
-        drive = os.environ.get("SystemDrive", "C:")
-        paths += [drive + "\\Windows.old", drive + "\\PerfLogs", drive + "\\$WinREAgent"]
-        return paths
+        return [str(self.data_dir), str(self.db_path.parent), *system_exclude_paths()]
 
 
 # What a new config.toml starts with where it differs from the Config defaults: the defaults are the most
@@ -155,21 +152,34 @@ FRESH_INSTALL = {
     "sqlite_cache_mb": 64,
 }
 
-# Throttle presets for the web UI. The numbers are the measured steps in docs/performance.md: indexing 2,506 files took
-# 22 s, 9 s and 3.8 s. Everything else in [throttle] is left as it is.
-THROTTLE_PRESETS: dict[str, dict] = {
-    "background": {"efficiency_mode": True, "background_io": True, "duty_factor": 1.0, "read_mb_per_sec": 4.0,
-                   "cpu_rate_percent": 10},
-    "balanced": {"efficiency_mode": False, "background_io": True, "duty_factor": 0.5, "read_mb_per_sec": 4.0,
-                 "cpu_rate_percent": 10},
-    "fast": {"efficiency_mode": False, "background_io": False, "duty_factor": 0.25, "read_mb_per_sec": 16.0,
-             "cpu_rate_percent": 10},
-}
+MAX_WORKERS = 16
+
+
+def fast_workers(cpus: int, memory_bytes: int, recycle_rss_mb: int) -> int:
+    """Parsing processes of the "fast" preset: one CPU is left for the indexer, which writes the database, and the
+    workers together may not grow past a quarter of the memory. Never fewer than the 3 of the other presets."""
+    by_memory = memory_bytes // 4 // (recycle_rss_mb * 1048576)
+    return max(3, min(MAX_WORKERS, cpus - 1, by_memory))
+
+
+def throttle_presets() -> dict[str, dict]:
+    """The speed presets of the web UI; everything else in [throttle] is left as it is. All of them set the same
+    keys, so that going from one to another leaves nothing behind. Measurements: docs/performance.md."""
+    # the memory rule uses the size of FRESH_INSTALL, not the current setting: the presets must not change with it
+    workers = fast_workers(os.cpu_count() or 1, total_memory(), FRESH_INSTALL["recycle_rss_mb"])
+    return {
+        "background": {"efficiency_mode": True, "background_io": True, "duty_factor": 1.0, "read_mb_per_sec": 4.0,
+                       "cpu_rate_percent": 10, "extract_workers": 3},
+        "balanced": {"efficiency_mode": False, "background_io": True, "duty_factor": 0.5, "read_mb_per_sec": 4.0,
+                     "cpu_rate_percent": 10, "extract_workers": 3},
+        "fast": {"efficiency_mode": False, "background_io": False, "duty_factor": 0.0, "read_mb_per_sec": 0.0,
+                 "cpu_rate_percent": 0, "extract_workers": workers},
+    }
 
 
 def detect_preset(cfg: Config) -> str:
     """Name of the throttle preset that `cfg` matches exactly, or "custom"."""
-    for name, values in THROTTLE_PRESETS.items():
+    for name, values in throttle_presets().items():
         if all(getattr(cfg, key) == value for key, value in values.items()):
             return name
     return "custom"
@@ -200,7 +210,7 @@ SPECS: dict[str, Spec] = {
     "pause_on_battery": Spec(bool), "pause_when_cpu_busy_percent": Spec(int, 0, 100),
     "schedule_windows": Spec(list, items="window"),
     "recycle_after_files": Spec(int, 1, 1_000_000), "recycle_rss_mb": Spec(int, 50, 4096),
-    "extract_workers": Spec(int, 0, 16),
+    "extract_workers": Spec(int, 0, MAX_WORKERS),
     "commit_every_files": Spec(int, 1, 100_000), "commit_every_seconds": Spec(int, 1, 3600),
     "sqlite_cache_mb": Spec(int, 1, 1024), "wal_autocheckpoint_pages": Spec(int, 100, 1_000_000),
     "usn_poll_seconds": Spec(int, 5, 86_400), "rescan_hours": Spec(int, 1, 8760),
@@ -252,7 +262,8 @@ def _window_item(text: str) -> str:
 
 def _path_item(text: str) -> str:
     if not os.path.isabs(text):
-        raise ValueError("must be a full path such as D:\\Documents")
+        example = "D:\\Documents" if os.sep == "\\" else "/home/you/Documents"
+        raise ValueError(f"must be a full path such as {example}")
     return os.path.normpath(text)
 
 
@@ -273,12 +284,12 @@ def _ext_pattern_item(text: str) -> str:
 
 
 def _glob_item(text: str) -> str:
-    pattern = text.replace("/", "\\")
+    pattern = native(text)
     # what is left after the wildcards and path separators is the actual name being matched. Empty (e.g.
     # "*", "?*", "*\*"), or a bare "." not anchored at the very start (e.g. "*.*", the old DOS "every
     # file" wildcard), means the pattern matches almost any name; ".*" itself is kept, it is the
     # documented way to exclude dotfiles (it only matches names that literally start with a dot).
-    literal = regex.sub(r"[*?\\]", "", pattern)
+    literal = regex.sub(r"[*?\\/]", "", pattern)
     if not literal or (literal == "." and not pattern.startswith(".")):
         raise ValueError(f"{text!r} would exclude almost every file; name a folder or a narrower pattern instead")
     return pattern
@@ -357,16 +368,18 @@ CONFIG_TEMPLATE = """\
 # which the Settings page does for you; after editing by hand, restart the service.
 
 [index]
-# Folders to index. Empty = all fixed (non-removable) drives.
+# Folders to index. Empty = all fixed (non-removable) drives on Windows, your home folder on Linux and macOS.
 roots = {roots}
-# Extra folders to skip (Windows, Program Files and ProgramData are always skipped).
+# Extra folders to skip. System folders are always skipped (Windows, Program Files and ProgramData, or
+# /proc, /sys and /dev).
 exclude_paths = {exclude_paths}
 # Files with these extensions (no dot) are never indexed, for example ["env", "pem", "msi*"]; * and ?
 # stand for any text and any one character.
 exclude_extensions = {exclude_extensions}
 # Files and folders with these names are never indexed, wherever they are. An entry is a name
-# ("node_modules"), a pattern for names (".*", "secret*", "*.bak"), or, with a backslash, a pattern for
-# the whole path ("*\\.ssh\\*", "D:\\Private\\*"). * matches any text, ? one character, case is ignored.
+# ("node_modules"), a pattern for names (".*", "secret*", "*.bak"), or, with a backslash (Linux and
+# macOS: a slash), a pattern for the whole path ("*\\.ssh\\*", "D:\\Private\\*", "/home/me/private/*").
+# * matches any text, ? one character, case is ignored.
 exclude_globs = {exclude_globs}
 index_hidden = {index_hidden}
 # Also list files whose content cannot be read (.doc, .zip, ...) by their folder and file name, so that a
@@ -390,11 +403,12 @@ max_media_mb = {max_media_mb}
 # How hard the indexer is held back. Each of these slows indexing down; lower/off = faster.
 # Process-level switches. On an idle test machine, efficiency_mode alone made indexing about
 # 2x slower and background_io about 1.5x; idle_priority costs nothing until something else
-# wants the CPU, so it is the one to keep.
+# wants the CPU, so it is the one to keep. efficiency_mode does nothing on Linux.
 efficiency_mode = {efficiency_mode}
 background_io = {background_io}
 idle_priority = {idle_priority}
-# Hard CPU cap for the indexer, percent of the whole machine (0 = off). Note that on a
+# CPU cap for the indexer and its workers together, percent of the whole machine (0 = off). Windows enforces
+# it; elsewhere sindex measures itself and rests, so short peaks go above it. Note that on a
 # machine with few cores 10% of the whole machine is less than one core.
 cpu_rate_percent = {cpu_rate_percent}
 # Hard memory cap for the indexer process in MB (0 = off).
@@ -403,6 +417,7 @@ memory_limit_mb = {memory_limit_mb}
 duty_factor = {duty_factor}
 read_mb_per_sec = {read_mb_per_sec}
 pause_on_battery = {pause_on_battery}
+# Pause while other programs use more than this much of the CPU (0 = never). sindex's own load does not count.
 pause_when_cpu_busy_percent = {pause_when_cpu_busy_percent}
 # Index only during these times of day, e.g. ["22:00-06:00"] (a window may pass midnight). Empty = always.
 schedule_windows = {schedule_windows}
@@ -420,6 +435,8 @@ commit_every_files = {commit_every_files}
 commit_every_seconds = {commit_every_seconds}
 sqlite_cache_mb = {sqlite_cache_mb}
 wal_autocheckpoint_pages = {wal_autocheckpoint_pages}
+# How often the record of changes is read (the NTFS change journal on Windows, what the watcher noted on Linux), and
+# how often folders without one are searched for changes (on macOS: all of them).
 usn_poll_seconds = {usn_poll_seconds}
 rescan_hours = {rescan_hours}
 
@@ -439,8 +456,9 @@ token = {token}
 search_complete_after_s = {search_complete_after_s}
 # Files per page of the search results. 0 = all the results on one page.
 results_per_page = {results_per_page}
-# Show the content of a found file in the web page (text, images, audio, PDF). The service reads files as
-# LocalSystem, so anyone on this computer who can open the page can then read whole indexed files. false = off.
+# Show the content of a found file in the web page (text, images, audio, PDF). false = off.
+# On Windows the service reads files as LocalSystem, so anyone on this computer who can open the page can then
+# read whole indexed files. On Linux and macOS only you can open the page.
 preview_enabled = {preview_enabled}
 """
 
@@ -488,8 +506,10 @@ def save(cfg: Config) -> None:
     path = cfg.data_dir / "config.toml"
     if path.exists():
         shutil.copy2(path, path.with_suffix(".toml.bak"))
+        keep_private(path.with_suffix(".toml.bak"))
     tmp = path.with_suffix(".toml.tmp")
     tmp.write_text(render(cfg), encoding="utf-8")
+    keep_private(tmp)  # it holds the token
     os.replace(tmp, path)
 
 
@@ -512,7 +532,7 @@ def public_settings(cfg: Config) -> dict:
         "values": {key: getattr(cfg, key) for key in SPECS},
         "specs": {key: {"kind": spec.kind.__name__, "lo": spec.lo, "hi": spec.hi, "zero_ok": spec.zero_ok,
                         "items": spec.items} for key, spec in SPECS.items()},
-        "presets": THROTTLE_PRESETS,
+        "presets": throttle_presets(),
         "preset": detect_preset(cfg),
     }
 
@@ -522,7 +542,7 @@ POINTER_NAME = "data-location.txt"
 
 def bootstrap_dir() -> Path:
     """The one folder that is known before any setting is read: it holds the pointer to a moved data folder."""
-    return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "sindex"
+    return data_root()
 
 
 def default_data_dir() -> Path:
@@ -564,10 +584,11 @@ def set_data_dir_pointer(folder: Path) -> None:
 
 def load(data_dir: Path | None = None) -> Config:
     data_dir = Path(data_dir or default_data_dir()).resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)  # the mode keeps other users out, not on Windows
     path = data_dir / "config.toml"
     if not path.exists():
         save(Config(**FRESH_INSTALL, token=secrets.token_urlsafe(24), data_dir=data_dir))
+    keep_private(path)
 
     with path.open("rb") as f:
         raw = tomllib.load(f)

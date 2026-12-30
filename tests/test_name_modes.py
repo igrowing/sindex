@@ -1,6 +1,8 @@
 """The three independent boxes: also in names, Use RegEx, Case sensitive."""
 
 import json
+import os
+import re
 import threading
 import time
 from urllib.parse import quote
@@ -51,7 +53,7 @@ def test_regex_matches_the_full_path_without_regard_to_case(named):  # noqa: F81
     assert names(named, r"\.txt$", names=True, regex=True) >= {"scan.txt", "notes.txt", "zebra-plan.txt"}
     assert names(named, r"invoices\d{4}.scan", names=True, regex=True) == {"scan.txt"}  # folder + file
     assert names(named, r"^zebra", names=True, regex=True) == set()  # the path starts with the drive
-    assert names(named, r"\\zebra-", names=True, regex=True) == {"zebra-plan.txt"}
+    assert names(named, re.escape(os.sep) + "zebra-", names=True, regex=True) == {"zebra-plan.txt"}
 
 
 def test_regex_can_be_case_sensitive(named):  # noqa: F811
@@ -172,7 +174,7 @@ def test_the_api_survives_a_runaway_regex(web, runaway):  # noqa: F811
 
 
 def test_a_regex_that_is_merely_big_still_works(runaway):
-    assert names(runaway, r"^.*\\a{10,}b\.txt$", names=True, regex=True) == {"a" * 60 + "b.txt"}
+    assert names(runaway, "^.*" + re.escape(os.sep) + r"a{10,}b\.txt$", names=True, regex=True) == {"a" * 60 + "b.txt"}
 
 
 def test_a_runaway_regex_over_the_contents_is_stopped_too(cfg, tmp_path):

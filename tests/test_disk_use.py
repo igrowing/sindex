@@ -73,7 +73,7 @@ def test_the_folders_below_a_folder_count_everything_below_them(tree):
     assert rows["x-y"]["text_bytes"] == size["other.txt"]
     assert res["here"]["text_bytes"] == size["top.txt"] and res["here"]["files"] == 1
     assert [r["name"] for r in res["rows"]] == sorted(rows, key=lambda n: rows[n]["text_bytes"], reverse=True)
-    assert res["chain"][-1] == str(root) and res["chain"][0].endswith(":\\")
+    assert res["chain"][-1] == str(root) and res["chain"][0] == root.anchor
 
 
 def test_the_shares_add_up_and_the_index_estimate_follows_the_text(tree):
@@ -91,7 +91,7 @@ def test_the_top_level_lists_the_drives(tree):
     cfg, root = tree
     res = use(cfg)
 
-    assert [r["path"] for r in res["rows"]] == [os.path.splitdrive(str(root))[0] + "\\"]
+    assert [r["path"] for r in res["rows"]] == [os.path.splitdrive(str(root))[0] + os.sep]
     assert res["rows"][0]["text_bytes"] == res["text_bytes"]
     assert res["chain"] == [] and res["here"] is None
 
@@ -187,7 +187,7 @@ def test_the_cli_lists_the_folders(tree, capsys):
     assert cli.main(["--data-dir", str(cfg.data_dir), "du", str(root)]) == 0
 
     out = capsys.readouterr().out
-    lines = [line for line in out.splitlines() if line.endswith(("\\a", "\\x-y"))]
+    lines = [line for line in out.splitlines() if line.endswith((os.sep + "a", os.sep + "x-y"))]
     assert len(lines) == 2
-    assert out.index("\\x-y") < out.index("\\a")  # biggest first: other.txt holds the most text
+    assert out.index(os.sep + "x-y") < out.index(os.sep + "a")  # biggest first: other.txt holds the most text
     assert "(files in " in out

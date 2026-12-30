@@ -17,14 +17,112 @@ from pathlib import Path
 
 from . import config, control, datadir
 from .indexer import EXIT_RECYCLE
-from .launcher import frozen, indexer_command
+from .launcher import frozen, indexer_command, watcher_command
+from .platform import CREATE_FLAGS, WATCHES_CHANGES, kill_tree
+from .platform.spool import create as create_spool
+from .platform.spool import spool_path
+from .watcher import EXIT_GAVE_UP
 from .web.server import WebServer
 
 log = logging.getLogger(__name__)
 
 SERVICE_NAME = "sindex"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CREATE_NO_WINDOW = 0x08000000
+
+
+def child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if not frozen():
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(PROJECT_ROOT), env.get("PYTHONPATH")]))
+    return env
+
+
+class WatcherProcess:
+    """Keeps the watcher process running (Linux; see watcher.py). All methods are called from one thread."""
+
+    STOP_TIMEOUT = 5  # it has nothing to finish
+    BACKOFF = 1.0  # doubled every time, up to the maximum; nothing is recorded while it is not running
+    MAX_BACKOFF = 900.0
+    SETTINGS = ("roots", "exclude_paths", "exclude_extensions", "exclude_globs", "index_hidden", "text_extensions",
+                "index_media_metadata", "index_all_names", "background_io")
+
+    def __init__(self, data_dir: Path, extra_args: list[str]) -> None:
+        self.data_dir = data_dir
+        self.extra_args = extra_args
+        self.proc: subprocess.Popen | None = None
+        self.gave_up = False  # until a setting changes
+        self._settings: list[object] | None = None
+        self._start_at = 0.0  # not before; afterwards the time of the last start
+        self._backoff = self.BACKOFF
+
+    def check(self) -> None:
+        """Start the process when it is not running."""
+        if self.proc is not None and self.proc.poll() is not None:
+            code = self.proc.returncode
+            self._close()
+            if code == EXIT_GAVE_UP:
+                self.gave_up = True
+                log.warning("changes are not noticed as they happen, see watcher.log")
+            else:
+                if time.monotonic() - self._start_at > 600:
+                    self._backoff = self.BACKOFF
+                log.error("watcher exited with code %s; restarting in %.0f s", code, self._backoff)
+                self._retry_later()
+        if self.proc is None and not self.gave_up and time.monotonic() >= self._start_at:
+            try:
+                self._start()
+            except (OSError, config.ConfigError) as e:
+                log.error("watcher not started: %s", e)
+                self._retry_later()
+
+    def _retry_later(self) -> None:
+        self._start_at = time.monotonic() + self._backoff
+        self._backoff = min(self._backoff * 2, self.MAX_BACKOFF)
+
+    def _start(self) -> None:
+        self._settings = self._read_settings()
+        spool = create_spool(self.data_dir)  # before the indexer looks for it, so that it waits for the watcher
+        try:
+            with open(self.data_dir / "logs" / "watcher-stderr.log", "ab") as stderr:
+                self.proc = subprocess.Popen(
+                    watcher_command("--data-dir", str(self.data_dir), "--spool-fd", str(spool), *self.extra_args),
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr, env=child_env(),
+                    cwd=str(self.data_dir), pass_fds=(spool,))
+        finally:
+            os.close(spool)
+        self._start_at = time.monotonic()
+        log.info("watcher started (pid %d)", self.proc.pid)
+
+    def _read_settings(self) -> list[object]:
+        cfg = config.load(self.data_dir)
+        return [getattr(cfg, name) for name in self.SETTINGS]
+
+    def settings_changed(self) -> None:
+        """Start again if what is watched depends on the change; check() does the starting."""
+        if self._settings is None or self._settings != self._read_settings():
+            self.stop()
+
+    def stop(self) -> None:
+        self.gave_up = False
+        self._start_at, self._backoff = 0.0, self.BACKOFF
+        if self.proc is None:
+            return
+        self._close()
+        spool_path(self.data_dir).unlink(missing_ok=True)  # worthless without the process; it names files
+        log.info("watcher stopped")
+
+    def _close(self) -> None:
+        proc, self.proc = self.proc, None
+        try:
+            proc.stdin.close()
+        except OSError as e:
+            log.debug("watcher stdin already closed: %s", e)
+        try:
+            proc.wait(self.STOP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            log.warning("watcher did not stop in time; killing it")
+            proc.kill()
+            proc.wait()
 
 
 class Supervisor:
@@ -35,6 +133,7 @@ class Supervisor:
         self.stop = stop
         self.extra_args = extra_args or []
         self.proc: subprocess.Popen | None = None
+        self.watcher = WatcherProcess(cfg.data_dir, self.extra_args) if WATCHES_CHANGES else None
         self.restarts = 0
         self.last_exit: int | None = None
         self.settings_error: str | None = None  # why the last settings request was not applied
@@ -47,13 +146,10 @@ class Supervisor:
 
     def _spawn(self) -> subprocess.Popen:
         cmd = indexer_command("--data-dir", str(self.cfg.data_dir), "--stdin-stop", *self.extra_args)
-        env = dict(os.environ)
-        if not frozen():
-            env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(PROJECT_ROOT), env.get("PYTHONPATH")]))
         stderr = open(self.cfg.data_dir / "logs" / "indexer-stderr.log", "ab")
         try:
             return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
-                                    env=env, cwd=str(self.cfg.data_dir), creationflags=CREATE_NO_WINDOW)
+                                    env=child_env(), cwd=str(self.cfg.data_dir), creationflags=CREATE_FLAGS)
         finally:
             stderr.close()
 
@@ -66,9 +162,7 @@ class Supervisor:
             proc.wait(self.STOP_TIMEOUT)
         except subprocess.TimeoutExpired:
             log.warning("indexer did not stop in time; killing it")
-            # /T: python.exe of a venv is a launcher with the real interpreter as its child
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                           capture_output=True, creationflags=CREATE_NO_WINDOW)
+            kill_tree(proc)
             proc.wait()
 
     def _apply_settings(self) -> bool:
@@ -91,6 +185,8 @@ class Supervisor:
                 log.info("settings applied: %s", ", ".join(changes))
                 self.settings_error = None
                 changed = True
+        if changed and self.watcher:
+            self.watcher.settings_changed()
         return changed
 
     def _queue_data_folder(self, request: object) -> None:
@@ -106,6 +202,8 @@ class Supervisor:
             return
         folder, mode = self._data_folder
         self._data_folder = None
+        if self.watcher:
+            self.watcher.stop()  # it writes to the old folder
         try:
             self.moved_to = datadir.switch(self.cfg, folder, mode)
         except datadir.DataFolderError as e:
@@ -124,11 +222,23 @@ class Supervisor:
         while time.monotonic() < deadline:
             if self.stop.wait(1.0):
                 return True
+            self._check_watcher()
             if self._apply_settings():
                 break
         return False
 
+    def _check_watcher(self) -> None:
+        if self.watcher:
+            self.watcher.check()
+
     def run(self) -> None:
+        try:
+            self._run()
+        finally:
+            if self.watcher:
+                self.watcher.stop()
+
+    def _run(self) -> None:
         backoff = 30.0
         while not self.stop.is_set():
             started = time.monotonic()
@@ -138,6 +248,7 @@ class Supervisor:
                 log.info("indexing stays stopped until the service is restarted")
                 self.stop.wait()
                 return
+            self._check_watcher()
             self.proc = self._spawn()
             log.info("indexer started (pid %d)", self.proc.pid)
             settings_changed = False
@@ -150,6 +261,8 @@ class Supervisor:
                     log.info("restarting the indexer to apply the new settings")
                     self._terminate(self.proc)
                     settings_changed = True
+                else:
+                    self._check_watcher()
             self.last_exit = code = self.proc.returncode
             if code == EXIT_RECYCLE or settings_changed:
                 self.restarts += 1

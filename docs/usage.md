@@ -22,8 +22,28 @@ Everything beyond the [quick start](../README.md): what is indexed, how search w
 - **Languages and encodings:** it detects BOMs, UTF-8/16, cp125x, KOI8-R, cp866, ISO-8859-x, Shift-JIS, EUC-JP,
   GB18030, Big5 and EUC-KR. Search ignores accents and case: Latin accents, Greek tonos, and Hebrew/Arabic vowel
   marks don't affect matching. CJK text is indexed as bigrams.
-- **Change tracking:** the NTFS USN journal. Volumes without one are rescanned periodically. Reading the journal
-  needs administrator rights, which the installed service has; a console run without them rescans instead.
+- **Disks that come and go:** while the disk of an indexed folder is not mounted, its files stay in the index. When it is
+  mounted, sindex looks for changes on it within about half a minute.
+- **Change tracking:**
+  - *Windows:* the NTFS USN journal. Volumes without one are rescanned periodically. Reading the journal needs
+    administrator rights, which the installed service has; a console run without them rescans instead.
+  - *Linux:* a small watcher process notes changes as they happen, and the indexer takes them over every
+    `usn_poll_seconds` (300). When sindex starts, it looks through all folders once, because nothing was noted while it
+    was off. A file that a program keeps open is read once the program closes it. Folders on network drives are
+    rescanned every `rescan_hours` (24) instead.
+  - *macOS (WIP):* all folders are looked through again every `rescan_hours`.
+
+### Linux: "more than ... folders would have to be watched"
+
+Linux limits how many folders a user can watch, and sindex uses at most three quarters of that limit. When your folders
+need more, sindex rescans every `rescan_hours` instead, and *Noticing changes* in the status box of the search page says
+so. Skip folders you do not need, or raise the limit and restart sindex:
+
+```sh
+echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/60-sindex.conf
+sudo sysctl --system
+sindex stop; sindex start
+```
 
 ## Searching
 
@@ -73,9 +93,9 @@ spreadsheet cannot run it as a formula. `/api/export.csv` takes the same paramet
 The button is greyed out while a search runs and when there are no results. A failed export shows its message under the
 extension line until you dismiss it; `HTTP 404` there means that the running sindex is older than the page, so restart it.
 
-Each result has **Open file** (in the app Windows associates with it) and **Open folder** (the folder in Explorer,
-with the file selected). A web page cannot start programs, so both ask the sindex server to do it. The installed
-service runs in Windows' isolated session 0, which has no desktop, so it starts them on the desktop of the user
+Each result has **Open file** (in the app your system associates with it) and **Open folder** (in the file
+manager; on Windows with the file selected). A web page cannot start programs, so both ask the sindex server to do it. The installed
+Windows service runs in Windows' isolated session 0, which has no desktop, so it starts them on the desktop of the user
 logged in at the console; with nobody logged in there, the request fails with a message.
 
 Tick **Preview** (next to *Export to CSV*) and a pane opens on the right; click a result to see its file there:
@@ -92,7 +112,7 @@ Tick **Preview** (next to *Export to CSV*) and a pane opens on the right; click 
 - Anything else (Office documents, HEIC, TIFF, RAW, video) says that it cannot be shown; use **Open file**.
 
 Only files that are in the index can be shown, and links or junctions put in their place are not followed. It is on
-by default. Because the service reads as `LocalSystem`, anyone on this computer who can open the page can then read
+by default. On Windows, because the service reads as `LocalSystem`, anyone on this computer who can open the page can then read
 whole indexed files, even those Windows would not let them open. Turn it off on the Settings page (*Search* settings,
 *File preview*) or with `preview_enabled = false` in `config.toml`.
 
@@ -125,7 +145,9 @@ sensitive is also ticked. A pattern is limited to 200 characters.
 
 ## Ways to open the search
 
-`sindex install` also puts a "sindex search" shortcut to the web UI on the all-users Desktop and in the Start menu
+On Linux and macOS (WIP): `sindex ui`, a bookmark of <http://127.0.0.1:8765/> after that, or `sindex search` in a terminal.
+
+On Windows, `sindex install` also puts a "sindex search" shortcut to the web UI on the all-users Desktop and in the Start menu
 (`sindex remove` deletes them). They open `http://<web_host>:<web_port>/` from `config.toml`; the UI is served over
 plain HTTP, not HTTPS. It also wires up three more ways to reach the same search without opening that shortcut:
 
@@ -143,7 +165,7 @@ plain HTTP, not HTTPS. It also wires up three more ways to reach the same search
 
 `sindex remove` undoes all three.
 
-The service keeps its data in `%ProgramData%\sindex` (or the folder chosen under *Data storage* in Settings):
+The service keeps its data in `%ProgramData%\sindex`, on Linux in `~/.local/share/sindex` (or the folder chosen under *Data storage* in Settings):
 
 | File | Purpose |
 |---|---|
@@ -151,8 +173,21 @@ The service keeps its data in `%ProgramData%\sindex` (or the folder chosen under
 | `index.db` | SQLite FTS5 index |
 | `logs\` | `service.log`, `indexer.log` (with a `progress: N files indexed, M files in queue` line after every 1000 files), `indexer-stderr.log` |
 | `status.json`, `paused`, `requests\`, `settings-requests\` | control files the web UI and CLI use to talk to the indexer and the service |
+| `changes.spool` | Linux: names of changed files on their way to the indexer; deleted when sindex stops |
 
 ## Who can open the web UI
+
+**On Linux and macOS (WIP)** only you can. Run `sindex ui` once: it opens the web UI in your browser and the browser keeps a
+cookie, so later your bookmark is enough. Any other request is refused: another account on the computer, another
+program, or a browser you have not opened this way (there you can also paste the `token` from `config.toml`). Run
+`sindex ui` again if the browser forgets the cookie (after clearing its data, or 400 days). `config.toml`, the index
+and the logs are readable by you only. A program that reads the search results, such as an RSS reader, has to send the
+token in the `X-Sindex-Token` header.
+
+What this does not do: protect from the administrator (`root`). And while your service is stopped, another user could
+start a program of their own on the port and receive the cookie from your browser.
+
+**On Windows** the rest of this section applies.
 
 The index holds the text of your files, so the web UI listens on `127.0.0.1` only and no other computer can reach
 it. `config.toml` is refused (and the service does not start) if `web_host` is anything but an IPv4 loopback
@@ -168,18 +203,20 @@ settings, the folder browser and the log viewer additionally need the token from
 
 The web UI has a **Settings** page (the gear link at the top right of the search page), in six tabs: Speed,
 Schedule, What to index, Search, Health and Maintenance. One *Save changes* button stores everything changed on the first
-four; a tab with a rejected value is marked and opened. It covers:
+four; a tab with a rejected value is marked and opened. Tabs with unsaved changes are marked too, and the browser
+asks before you leave the page with them. It covers:
 
-- **Speed:** the presets Background, Balanced and Fast (the measured steps below: 22 s, 9 s and 3.8 s for the
-  test files), the two pause rules, and all the other `[throttle]` values under *Advanced*.
+- **Speed:** the presets Background, Balanced and Fast ([measurements](performance.md#the-speed-presets)), the two pause rules, and all the other `[throttle]` values under *Advanced* (without those
+  that do nothing on your system).
 - **Schedule and freshness:** `schedule_windows` (for example `22:00-06:00`; the indexer pauses outside them),
   `rescan_hours` and `usn_poll_seconds`.
 - **What to index:** roots and folders to skip (picked in a folder browser, with the chosen folders listed beside it;
-  the browser lists folders of this computer and needs the web token), then *Files and folders to skip anywhere* and
+  the browser lists folders of this computer, on Linux and macOS (WIP) starting with your home folder, the whole computer
+  and the mounted disks, and needs the web token), then *Files and folders to skip anywhere* and
   *File types to skip* (side by side), the file types read as text, hidden files, and the size limits.
   The first list holds names and patterns, one per line (`exclude_globs`): a name (`node_modules`) or a pattern for
   names (`.*`, `tmp*`, `*.bak`) skips every file and folder with such a name, wherever it is; a pattern with a
-  backslash is matched against the whole path (`*\.ssh\*`, `D:\Private\*`). `*` is any text, `?` one character, and
+  backslash, on Linux and macOS (WIP) a slash, is matched against the whole path (`*\.ssh\*`, `D:\Private\*`, `*/.ssh/*`). `*` is any text, `?` one character, and
   case is ignored. It starts with the usual cache and trash folders (`node_modules`, `__pycache__`, `venv`, ...) and
   dotfiles (`.*`). The file types list takes extensions with or without a dot, separated by spaces, commas or lines,
   and may use the wildcards too (`env pem msi*`); it starts with a few binary and key/certificate extensions
@@ -195,7 +232,7 @@ four; a tab with a rejected value is marked and opened. It covers:
   switches to data that is already there, for example an index built earlier or on another machine (it needs an
   `index.db` of this or an older version, or a `config.toml`, or both). The old folder is not touched: delete it
   yourself once the new one works. `config.toml` cannot say where its own folder is, so the choice is written to
-  `%ProgramData%\sindex\data-location.txt` and read at every start; it takes effect when the service is restarted,
+  `data-location.txt` in the standard data folder and read at every start; it takes effect when the service is restarted,
   and indexing stays stopped until then. The folder must exist and be on a local fixed drive (SQLite's
   write-ahead log does not work on network shares). A folder given with `--data-dir` or `SINDEX_HOME` cannot be
   changed here. The index can still be kept apart from the data folder with `db_dir` in `config.toml`; the page then
@@ -209,14 +246,16 @@ four; a tab with a rejected value is marked and opened. It covers:
   exact: the indexer records each file's text size as it stores it (`files.text_bytes`), and measures the files of
   an index from before this, a batch at a time, while it is idle. The share of the index file (word index, file
   list and the rest) is estimated as proportional to the text. *Skip…* adds the folder to *Folders to skip* after
-  saying what it would remove; the indexer restarts and removes its files, and *Compact database* then gives the
-  space back to Windows. The section is added up when the tab is opened: on an index of 105,000 files and 227,000
+  saying what it would remove; the indexer restarts and removes its files, and *Compact database* then makes
+  the index file smaller. The section is added up when the tab is opened: on an index of 105,000 files and 227,000
   listed names in 32,000 folders it took 0.5 s for the drives or the biggest anywhere and 0.16 s inside one folder,
   with memory for the depth of the tree and the rows shown, not for every folder. `sindex du [PATH] [--top N]`
   prints the same in the terminal.
 - **Indexing health:** the files that ended as error, too big, not text, cut short or empty, with their error, and a
   retry for one file or for a whole group (after raising a size limit, for example).
-- **Maintenance:** rebuild everything, optimize the search index, compact the database (both run when the queue is
+- **Maintenance:** rebuild everything (deletes the index, which frees its disk space at once, and starts again, so search is incomplete until it is done;
+  while the disk of an indexed folder is not mounted, the index is kept and only refreshed, so that the files on that
+  disk stay in it), optimize the search index, compact the database (both run when the queue is
   empty, rewrite much of the database and cannot be interrupted), and reindex a path.
 
 The **Log** link in the status panel of the search page opens a read-only log viewer: the indexer log, the service

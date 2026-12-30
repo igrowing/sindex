@@ -7,7 +7,7 @@ charset-normalizer>=3.3
 Pillow>=10.0
 pymediainfo>=6.1
 pypdf[cryptodome]>=4.0
-pywin32>=306
+pywin32>=306; sys_platform == 'win32'
 regex>=2023.12
 
 # packaging the Windows executable ([project.optional-dependencies] build)

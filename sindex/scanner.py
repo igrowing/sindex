@@ -15,6 +15,8 @@ from . import db
 from .config import Config
 from .extract import MEDIA_KINDS, file_ext, kind_of, lists_name_only
 from .filters import A_DIRECTORY, PathFilter
+from .paths import fold, storable
+from .platform import device_of, file_attributes, same_volume
 from .throttle import Throttle
 
 log = logging.getLogger(__name__)
@@ -51,6 +53,7 @@ def scan(conn: sqlite3.Connection, top: str, filt: PathFilter, throttle: Throttl
     queued = 0
     dirs = 0
     listed = 0  # names of files whose content is not read that were added or dropped
+    unstorable = 0
     stack = [top] if not filt.dir_excluded(top) else []
     conn.execute("BEGIN")
     try:
@@ -61,28 +64,33 @@ def scan(conn: sqlite3.Connection, top: str, filt: PathFilter, throttle: Throttl
             named: dict[str, str] = {}  # files whose content is not read: kept by their name alone
             subdirs: list[str] = []
             try:
+                device = device_of(d)
                 with os.scandir(d) as it:
                     for e in it:
+                        if not storable(e.name):
+                            unstorable += 1
+                            log.debug("not indexed, its name is not valid Unicode: %r", e.path)
+                            continue
                         try:
                             st = e.stat(follow_symlinks=False)  # served from the directory listing
                         except OSError:
                             continue
-                        attrs = st.st_file_attributes
+                        attrs = file_attributes(st, e.name)
                         if attrs & A_DIRECTORY:
-                            if not filt.skip_dir_entry(e.path, e.name, attrs):
+                            if same_volume(st, device) and not filt.skip_dir_entry(e.path, e.name, attrs):
                                 subdirs.append(e.path)
                         else:
                             ext = file_ext(e.name)
                             kind = kind_of(ext, cfg)
                             if (kind or lists_name_only(ext, cfg)) and not filt.skip_file_entry(e.path, e.name, attrs):
                                 if kind:
-                                    seen[e.name.lower()] = (e.name, st.st_size, st.st_mtime_ns)
+                                    seen[fold(e.name)] = (e.name, st.st_size, st.st_mtime_ns)
                                 else:
-                                    named[e.name.lower()] = e.name
+                                    named[fold(e.name)] = e.name
                 # the stack pops the last one first: folders are walked in ascending order, so that new ones are
                 # numbered in path order and the rows of all of them are appended at the ends of the tables and
                 # their indexes, which fills pages instead of splitting them
-                subdirs.sort(key=str.lower, reverse=True)
+                subdirs.sort(key=fold, reverse=True)
                 stack.extend(subdirs)
             except (FileNotFoundError, NotADirectoryError):
                 pass  # gone: every file we know here gets queued (and then removed)
@@ -94,15 +102,15 @@ def scan(conn: sqlite3.Connection, top: str, filt: PathFilter, throttle: Throttl
             if dir_id is not None:
                 for file_id, name, size, mtime_ns in conn.execute(
                         "SELECT id, name, size, mtime_ns FROM files WHERE dir_id = ?", (dir_id,)).fetchall():
-                    entry = seen.pop(name.lower(), None)
-                    if name.lower() in named:
+                    entry = seen.pop(fold(name), None)
+                    if fold(name) in named:
                         db.delete_file(conn, file_id)  # its content is not read any more: it stays by name alone
                     elif force or entry is None or entry[1] != size or entry[2] != mtime_ns:
                         stage, prio = queue_target(name, cfg, force=force)
                         db.enqueue(conn, os.path.join(d, name), stage, reason=reason, priority=prio)
                         queued += 1
                 for (name,) in conn.execute("SELECT name FROM names WHERE dir_id = ?", (dir_id,)).fetchall():
-                    if named.pop(name.lower(), None) is None:
+                    if named.pop(fold(name), None) is None:
                         db.unlist_name(conn, dir_id, name)  # gone, readable now, or excluded
                         listed += 1
             if named:
@@ -125,8 +133,8 @@ def scan(conn: sqlite3.Connection, top: str, filt: PathFilter, throttle: Throttl
                 conn.execute("BEGIN")
 
         # directories we have files for that vanished or became excluded
-        stale = conn.execute("SELECT id, path FROM dirs WHERE path = ? OR path LIKE ? ESCAPE '^'",
-                             (top, db.like_under(top)))
+        condition, params = db.under("path", top)
+        stale = conn.execute(f"SELECT id, path FROM dirs WHERE {condition}", params)
         for dir_id, d in stale:  # streamed from the cursor, not materialized; `dirs` is not changed meanwhile
             throttle.checkpoint()
             if filt.dir_excluded(d) or not os.path.isdir(d):
@@ -140,5 +148,7 @@ def scan(conn: sqlite3.Connection, top: str, filt: PathFilter, throttle: Throttl
     except BaseException:
         conn.execute("ROLLBACK")
         raise
+    if unstorable:
+        log.warning("%s: %d files and folders not indexed, their names are not valid Unicode", top, unstorable)
     log.info("scanned %s: %d dirs, %d files queued, %d names listed", top, dirs, queued, listed)
     return queued

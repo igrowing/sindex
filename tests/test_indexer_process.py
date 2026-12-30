@@ -99,7 +99,8 @@ def test_stdin_closed_notices_the_writer_going_away():
         time.sleep(1.0)
         assert proc.poll() is None, "an open pipe is not closed"
         proc.stdin.close()
-        out, _ = proc.communicate(timeout=20)
+        proc.wait(timeout=20)  # not communicate(): it flushes the closed pipe, which fails on Linux
+        out = proc.stdout.read()
     finally:
         proc.kill()
     assert out.strip() == "closed"

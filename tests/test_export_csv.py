@@ -15,7 +15,7 @@ from sindex.search import find, present
 from sindex.web import server as server_module
 from sindex.web.server import EXPORT_COLUMNS, export_filename, results_csv
 
-from .conftest import call
+from .conftest import call, windows_only
 from .test_index_search import run_index
 
 COUNT = 25  # more than a page of 20
@@ -78,6 +78,7 @@ def test_text_that_a_spreadsheet_would_run_as_a_formula_is_quoted(start):
         assert row[4] == "'" + start + "cmd"
 
 
+@windows_only
 def test_a_date_before_1970_is_given_in_utc_and_says_so():
     row = list(csv.reader(io.StringIO(results_csv(
         [{"dir": "D:\\d", "name": "n.txt", "size": 1, "mtime": -86400.0, "snippet": ""}]))))[1]

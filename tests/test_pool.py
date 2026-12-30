@@ -135,6 +135,14 @@ def test_close_leaves_no_process_behind(make_pool, tmp_path):
     assert not pool._workers
 
 
+def test_the_indexer_learns_how_much_cpu_its_workers_used(cfg, make_pool, tmp_path):
+    pool = make_pool(1)
+    pool.submit(Task(1, str(text_file(tmp_path)), "text", 10))
+    collect(pool, 1)
+    assert pool._ledger[1] > 0, "starting a worker alone takes CPU time"
+    assert pool._throttle.cpu._ledger is pool._ledger
+
+
 def test_read_limit_is_shared_between_workers(cfg, make_pool):
     pool = make_pool(4, read_mb_per_sec=8.0)
     assert pool._cfg.read_mb_per_sec == 2.0

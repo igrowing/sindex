@@ -6,6 +6,9 @@ import pytest
 
 from sindex import db
 from sindex.extract import MediaFields
+from sindex.paths import CASE_SENSITIVE
+
+from .conftest import local, windows_only
 
 # schema 1, as sindex 0.2.8 created it (only the tables the conversion touches differ from schema 2)
 SCHEMA_V1_FILES = """
@@ -40,6 +43,7 @@ def _v1_index(path):
     return conn
 
 
+@windows_only
 def test_a_schema_1_index_is_converted_keeping_ids_text_and_media(tmp_path):
     conn = _v1_index(tmp_path / "index.db")
 
@@ -57,6 +61,7 @@ def test_a_schema_1_index_is_converted_keeping_ids_text_and_media(tmp_path):
     conn.close()
 
 
+@windows_only
 def test_the_converted_index_enforces_one_row_per_file(tmp_path):
     conn = _v1_index(tmp_path / "index.db")
     db.init(conn)
@@ -81,24 +86,25 @@ def test_a_folder_gets_one_number_and_keeps_it(tmp_path):
     conn = db.connect(tmp_path / "index.db")
     db.init(conn)
 
-    first = db.add_dir(conn, "D:\\docs")
+    first = db.add_dir(conn, local("D:\\docs"))
 
-    assert db.add_dir(conn, "d:\\DOCS") == first  # folders compare without case, as Windows does
-    assert db.find_dir(conn, "D:\\docs") == first
-    assert db.find_dir(conn, "D:\\other") is None
+    if not CASE_SENSITIVE:
+        assert db.add_dir(conn, local("d:\\DOCS")) == first  # without case, as Windows does
+    assert db.find_dir(conn, local("D:\\docs")) == first
+    assert db.find_dir(conn, local("D:\\other")) is None
     conn.close()
 
 
 def test_a_folder_is_forgotten_only_when_nothing_is_left_in_it(tmp_path):
     conn = db.connect(tmp_path / "index.db")
     db.init(conn)
-    kept, listed = db.add_dir(conn, "D:\\a"), db.add_dir(conn, "D:\\a\\b")
-    db.add_dir(conn, "D:\\a\\c")  # nothing in it
+    kept, listed = db.add_dir(conn, local("D:\\a")), db.add_dir(conn, local("D:\\a\\b"))
+    db.add_dir(conn, local("D:\\a\\c"))  # nothing in it
     conn.execute("INSERT INTO files (dir_id, name, size, mtime_ns, status, indexed_at) VALUES (?, 'x.txt', 1, 1, "
                  "'ok', 1)", (kept,))
     db.list_name(conn, listed, "y.doc")
 
-    assert db.drop_empty_dirs(conn, "D:\\a") == 1
+    assert db.drop_empty_dirs(conn, local("D:\\a")) == 1
     assert conn.execute("SELECT id FROM dirs ORDER BY id").fetchall() == [(kept,), (listed,)]
     db.unlist_name(conn, listed, "y.doc")
     db.drop_dir_if_empty(conn, listed)

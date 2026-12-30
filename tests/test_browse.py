@@ -2,11 +2,12 @@
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
 from sindex import control
-from sindex.usn import fixed_drives
+from sindex.platform import browse_roots, default_roots
 
 from .conftest import call
 
@@ -35,13 +36,21 @@ def test_a_path_is_normalized(tree):
 
 
 def test_the_parent_of_a_drive_root_is_the_drive_list():
-    drive = fixed_drives()[0]
+    root = browse_roots()[0][1]  # a drive on Windows, the home folder elsewhere
 
-    listing = control.list_folders(drive)
+    listing = control.list_folders(Path(root).anchor)
 
     assert listing["parent"] == ""
-    assert control.list_folders("")["folders"][0]["path"] == drive
+    assert control.list_folders("")["folders"][0]["path"] == root
     assert control.list_folders("")["parent"] is None
+
+
+@pytest.mark.skipif(os.sep == "\\", reason="Windows starts with its drives")
+def test_the_whole_computer_can_be_browsed_but_is_not_the_default():
+    starts = [f["path"] for f in control.list_folders("")["folders"]]
+
+    assert starts[:2] == [os.path.expanduser("~"), "/"]
+    assert default_roots() == [os.path.expanduser("~")], "what is indexed while nothing is chosen"
 
 
 @pytest.mark.parametrize("path", ["relative\\folder", "no-drive"])

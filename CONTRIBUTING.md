@@ -4,12 +4,21 @@
 
 ## Set up
 
-Windows 11 and Python 3.12+ (tested with 3.14).
+Python 3.12+ (tested with 3.12 and 3.14) on Windows 11 or Linux.
 
 ```powershell
 py -3.12 -m venv .venv
 .venv\Scripts\pip install -e .[dev]
 ```
+
+On Linux, with [uv](https://docs.astral.sh/uv/) (it brings Python too). Below, read `.venv/bin/` for `.venv\Scripts\`:
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install -e ".[dev]"
+```
+
+A `.venv` made on Windows does not work on Linux; on a disk that both use, give the Linux one another name.
 
 ## Run it in a console (no install)
 
@@ -43,7 +52,7 @@ Reading the USN journal needs administrator rights. Without them, sindex falls b
 - **State:** `sindex --data-dir .\data status`, or `/api/status`. `status.json` in the data folder is the indexer's own
   report.
 
-The data folder is `%ProgramData%\sindex` for the installed service (or the one chosen in Settings):
+The data folder is `%ProgramData%\sindex`, on Linux `~/.local/share/sindex`, for the installed service (or the one chosen in Settings):
 
 | File | Purpose |
 |---|---|
@@ -54,7 +63,8 @@ The data folder is `%ProgramData%\sindex` for the installed service (or the one 
 
 ## Install the service from the Python environment
 
-Needs an elevated prompt.
+On Windows it needs an elevated prompt. On Linux: `uv tool install --force --python 3.12 .`, then
+`sindex install --start`; it is a service of your own user, without `sudo`.
 
 ```powershell
 .venv\Scripts\sindex install     # auto start (delayed), runs as LocalSystem
@@ -67,6 +77,15 @@ service that was stopped stays stopped unless you pass `--start`.
 
 To uninstall, run `sindex remove`. The service host is copied to `.venv\sindex-service\`, so keep the venv in place
 while the service is installed.
+
+## Update the service after changes in Linux environment:
+
+```
+cd <your_storage>/sindex
+uv build --wheel --out-dir dist
+uv tool install --force --python 3.12 ./dist/sindex-<version>-py3-none-any.whl
+sindex install --start
+```
 
 ## Build the Windows executable
 
@@ -82,10 +101,10 @@ several `sindex.exe` processes.
 
 ## Releases
 
-- **A push to any branch but `main`, and a pull request into `main`,** run `ruff` and the unit tests on Windows with
-  Python 3.12 and 3.14 (`.github/workflows/tests.yml`).
+- **A push to any branch but `main`, and a pull request into `main`,** run `ruff` and the unit tests on Windows, Ubuntu
+  and macOS (WIP) with Python 3.12 and 3.14 (`.github/workflows/tests.yml`).
 - **A push to `main`,** including a merged pull request, runs the same checks, builds the executable and publishes the
-  release `v<version>` with `sindex-windows-x64.zip` and its `.sha256` (`.github/workflows/release.yml`). The version
+  release `v<version>` with `sindex-windows-x64.zip`, its `.sha256` and the `.whl` for Linux (`.github/workflows/release.yml`). The version
   comes from `pyproject.toml`. If that version is released already, nothing is published.
 
 ## Register the service by hand

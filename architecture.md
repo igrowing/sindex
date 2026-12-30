@@ -1,6 +1,9 @@
 # sindex architecture
 
-`sindex` is a Windows 11 service that full-text indexes local files and serves a local search page. Every design
+`sindex` is a service that full-text indexes local files and serves a local search page, on Windows 11 and Linux (macOS (WIP)
+is written but untested). The diagrams show Windows. Elsewhere it is a service of the user (systemd, launchd) without
+administrator rights, `platform/` holds what differs, and changes come from a watcher process (Linux, section 6) or from
+periodic rescans (macOS (WIP)). Every design
 decision is judged against one requirement: **minimal CPU, RAM and SSD writes, even if indexing gets slower.**
 `README.md` explains what it does and how to install it; `AGENTS.md` explains how to change it. This file explains how
 the pieces fit together.
@@ -83,7 +86,7 @@ Why this shape:
 
 | Decision | Reason |
 |---|---|
-| Parsing is in a child process, not the service | Only a new process returns memory to Windows. The supervisor recycles the indexer every `recycle_after_files` files or when it grows past `recycle_rss_mb`. |
+| Parsing is in a child process, not the service | Only a new process returns memory to the system. The supervisor recycles the indexer every `recycle_after_files` files or when it grows past `recycle_rss_mb`. |
 | Parsing is in worker processes, not the indexer | One Python process can use one core at most, and PDF parsing is where the time goes. The indexer stays the single writer, so workers send text back over pipes. |
 | `stdin` pipe from supervisor to indexer | EOF on stdin means "finish the current file and exit". A killed service still ends the indexer, and the indexer ends the workers. |
 | Web UI controls the indexer through files | The web layer needs no write access to the database and no IPC protocol. |
@@ -173,7 +176,7 @@ Hard boundaries:
 * `extract/*` and `textnorm.py` never import `db`, `search`, `scanner`, `indexer`, `service`, `web`, `control` or
   `cli`. `extract` may use `config` and `throttle`.
 * SQL lives only in `db.py`, `search.py`, `control.py`, `scanner.py` and `indexer.py`. The web layer has none.
-* `ctypes` and pywin32 code lives only in `throttle.py`, `usn.py`, `usersession.py`, `service.py` and the service commands of `cli.py`.
+* `ctypes` and pywin32 code lives only in `platform/`, `throttle.py`, `usn.py`, `usersession.py`, `service.py` and the service commands of `cli.py`.
 * No module-level singletons. `Config`, connections and `Throttle` are passed as arguments and constructed at entry
   points (`cli.py`, `service.py`, `indexer.main`).
 
@@ -186,7 +189,10 @@ Hard boundaries:
 | `scanner.py` | One-directory-at-a-time walk that reconciles a subtree with the `files` and `names` tables and fills `queue`. |
 | `usn.py` | NTFS change journal (`Journal`, `Change`, `JournalError`), drive discovery. |
 | `usersession.py` | Starts a program on the logged-in user's desktop from the Session 0 service (Open file / Open folder), and the `show` helper that opens a file there and focuses its window. |
-| `launcher.py` | Command lines that start another sindex process (the indexer, internal helpers). |
+| `changes.py` | `Change`, `JournalError`, `JournalStarting`: what every source of changes reports to the indexer. |
+| `watcher.py` | The watcher process (Linux): keeps one inotify watch per folder and writes changed paths to the spool. |
+| `platform/inotify.py`, `platform/spool.py` | The inotify binding; the file between the watcher and the indexer (`SpoolWriter`, `SpoolReader`). |
+| `launcher.py` | Command lines that start another sindex process (the indexer, the watcher, internal helpers). |
 | `throttle.py` | `Throttle` (duty cycle, pause rules, read rate), `ThrottledReader`, Job Object and priority setup. |
 | `indexer.py` | The indexer process: queue loop, write batching, volumes, requests, maintenance, measuring the stored text of an older index, status file. |
 | `extract/__init__.py` | `kind_of`, `lists_name_only`, `file_ext`, `max_bytes`, `Context`, `MediaFields`, dispatch `extract()`. |
@@ -197,7 +203,7 @@ Hard boundaries:
 | `search.py` | Query language, `build_match()`, `find()` (what matches) and `present()` (sorted page with snippets), `search()` for both, the names modes. |
 | `control.py` | Control-file writers (pause, requests, settings, data folder), status and statistics readers, `disk_use()` (what takes the space, by folder), folder browser, log reader. |
 | `datadir.py` | Moving the data folder (config, index, logs): `plan()` checks, `switch()` copies or adopts; run by the supervisor between two indexers. |
-| `service.py` | `Supervisor` (also applies settings and data-folder changes), `SindexService` (pywin32), install helpers, `run_core`. |
+| `service.py` | `Supervisor` (also applies settings and data-folder changes), `WatcherProcess` (Linux), `SindexService` (pywin32), install helpers, `run_core`. |
 | `web/server.py` | HTTP routes, token and Host checks, `SearchRegistry` for cancelling superseded searches, `FoundCache` that keeps a tab's finished or running search for another sort or page. |
 | `web/preview.py` | What the file preview needs besides HTTP: shown types, signed addresses, byte ranges, opening without following links, marked parts of a text file. |
 | `cli.py` | Subcommands, shortcuts, context menu, App Paths, Explorer search connector, elevation. |
@@ -596,9 +602,31 @@ flowchart TD
 * The journal position is recorded **before** a full scan starts, so a change made during the scan is not missed.
 * Position and queued changes are saved in one transaction.
 * Reading the journal needs administrator rights. Without them, or on a volume without a journal, the indexer falls
-  back to a periodic rescan (`rescan_hours`).
+  back to a periodic rescan (`rescan_hours`). It tries the journal again every `usn_poll_seconds`.
+
+### Linux: the watcher process
+
+Linux keeps no record of changes. inotify reports them only to a process that listens, folder by folder, and the indexer
+is recycled too often to be that process. So the supervisor also starts `sindex.watcher`, which appends changed paths to
+`changes.spool` in the data folder. `SpoolReader` gives the indexer the interface of the NTFS journal (id, position,
+read), so the flow above is the same, with one "volume" per root.
+
+* **A new id means "look through everything".** The watcher sets one when it starts, after the kernel dropped events
+  (`IN_Q_OVERFLOW`), and when the spool passes 8 MB, which also keeps the file small.
+* **Watch first, look afterwards.** A folder gets its watch before it is listed. A new or moved folder is reported only
+  when everything below it is watched, and the indexer then scans it. While the watcher prepares, the indexer holds
+  its full scan back (`JournalStarting`).
+* **A lock tells whether the spool can be trusted.** The supervisor locks the file and hands it to the watcher. The lock
+  ends with the process, however it ends, so a leftover file is recognised.
+* **Limits.** At most 3/4 of `fs.inotify.max_user_watches` are used. Beyond that the watcher writes the reason into the
+  spool and ends, and the indexer goes back to rescans. Network file systems and `fuse.*` are never watched.
+* **Mounted disks.** The roots are compared by device and inode every 30 s; one that changed is watched anew.
+* A file is reported when its writer closes it (`IN_CLOSE_WRITE`), not at every write. Changes through a memory
+  map are not reported at all; the scan at the next start finds them.
 * A deleted or newly excluded file is queued too; `_prepare_file` then finds it missing or filtered and removes its
   rows. Listed names are not queued: the scanner and `_on_change` add or drop them directly.
+* A root whose disk is not mounted is not scanned (`Indexer._check_disks`): its files stay in the index, and what is
+  queued on it waits, together with a scan of the root. Both run once the disk is there; an idle indexer looks every 30 s.
 * A scan walks the folders of a subtree in ascending path order and commits every 200 folders.
 * When indexing rules change (`exclude_paths`, `exclude_globs`, `exclude_extensions`, `text_extensions`, hidden
   files, the media switch, `index_all_names`), the new rules are stored in `meta` only after the rescan they cause has
@@ -761,7 +789,7 @@ flowchart LR
 | `paused` file | `Throttle` via `Indexer._user_pause` | Indexer commits and idles until the file is removed. Worker processes check the same flag. |
 | `{"path": ...}` | `Indexer._handle_request` | Enqueue a forced `dir` or file entry. |
 | `{"status": ...}` | `Indexer._retry_status` | Requeue every file that ended with that status. |
-| `{"rebuild": true}` | `Indexer._handle_request` | Enqueue a forced scan of every root. |
+| `{"rebuild": true}` | `Indexer._handle_request` | Empty the index (`db.clear`), shrink the file and enqueue a scan of every root. If the disk of a root is not mounted, keep the index and enqueue forced scans instead; that of the missing disk waits until it is mounted. |
 | `{"maintenance": ...}` | `Indexer._run_maintenance` | `optimize` (FTS merge) or `vacuum` (VACUUM, "Compact database" in the UI), run only when the queue is empty. |
 | settings request | `Supervisor._apply_settings` | Validated by the web layer, written to `config.toml` by the service, then the indexer restarts. A rejected change leaves the file as it was and is shown in the status. |
 | data folder request (also in `settings-requests/`) | `Supervisor._queue_data_folder`, `_switch_data_folder` | Checked at once by `datadir.plan()`, carried out between two indexers by `datadir.switch()`, which copies the data or adopts the folder and records it for the next start; the indexer stays stopped until the service is restarted. |
@@ -829,7 +857,7 @@ Because the goal is a tiny footprint, throttling is part of the architecture rat
 
 ```mermaid
 flowchart TB
-    subgraph OS["Windows-level limits (throttle.py, set once per process)"]
+    subgraph OS["Limits of the system (platform/, set once per process; here Windows)"]
         A["IDLE priority class"]
         B["Background mode: low I/O and memory priority"]
         C["EcoQoS (Efficiency mode)"]
@@ -874,19 +902,22 @@ The numbers here are the frugal defaults; a new installation starts with faster 
 - The service process only supervises and serves the web UI. A separate child process does all parsing. It runs at
   IDLE priority in background mode (low I/O and memory priority) with EcoQoS ("Efficiency mode" in Task Manager),
   inside a Job Object with a hard memory cap (256 MB) and a hard CPU cap (10% of the machine).
+- On Linux the child runs with `SCHED_IDLE`, idle I/O priority and a memory limit (`RLIMIT_DATA`). There is no hard CPU
+  cap (user services do not get the `cpu` controller everywhere), so `Throttle` keeps to `cpu_rate_percent` itself.
 - The child is restarted every 1000 files or when it grows past 150 MB. Work is persisted in the `queue` table.
-  Only a new process gives memory back to Windows, which is why `sindex index` also runs the indexer as recycled
+  Only a new process gives memory back to the system, which is why `sindex index` also runs the indexer as recycled
   children. PDFs are the heavy part, because pypdf parses whole pages: a page can need 30 to 130 MB while it is
   decoded. After each page the decoded objects are dropped, and a page that does not fit under the 256 MB cap is
   skipped without losing the rest of the document.
-- Parsing runs in `extract_workers` extra processes (3 by default), because a Python process can use one core at most
+- Parsing runs in `extract_workers` extra processes (3 by default, more with the *Fast* preset), because a Python process can use one core at most
   and PDF parsing is where nearly all the time goes. The indexer hands each queued file to a free worker and only
   stores the text that comes back, so it stays the single writer of the database. Workers are started when first
   needed, replaced when they grow past `recycle_rss_mb` or after `recycle_after_files` files (and if one dies, only its
   file is recorded as an error), and end with the indexer, even if the service is killed. `extract_workers = 0`
   parses in the indexer itself, one file at a time.
 - A duty cycle sleeps as long as it works (`duty_factor`) and reads are rate-limited (`read_mb_per_sec`). Indexing
-  pauses on battery, when the system is busy, or when you pause it.
+  pauses on battery, when other programs keep the system busy, or when you pause it. The indexer and its workers add
+  up their own CPU time in shared memory (`throttle.CpuMeter`) and subtract it, so sindex never pauses for itself.
 - Everything is streamed: 64 KB reads, incremental decoders, expat for Office XML, one PDF page at a time, and one
   directory at a time while scanning. SQLite uses an 8 MB page cache and no mmap.
 
@@ -919,8 +950,8 @@ wildcard at its start or inside finds nothing there.
    `NotText` in `extract/*`; the journal raises `JournalError`; throttling raises `Stopped`.
 6. **Text goes through `textnorm`.** Stored text uses `normalize()`; queries use `search.build_match()`. Bypassing
    either silently breaks matching.
-7. **Windows code is isolated.** `ctypes` and pywin32 stay in `throttle.py`, `usn.py`, `usersession.py`, `service.py` and
-   the service commands of `cli.py`; there are no cross-platform shims.
+7. **System code is isolated.** `ctypes`, pywin32 and everything that differs between systems stay in `platform/`,
+   `usn.py`, `usersession.py`, `service.py` and the service commands of `cli.py`.
 8. **Dependencies are explicit.** `Config`, connections and throttles are passed as arguments; long-lived objects are
    built only at entry points.
 
@@ -1054,6 +1085,17 @@ threading model above would still be needed for parsing and database writes.
 ---
 
 ## 13. Security model
+
+This section describes Windows. **Linux and macOS (WIP)** run sindex as the user, and keep other users out
+(`platform.PRIVATE_WEB`):
+
+* Every route asks for the token, as the `X-Sindex-Token` header or a cookie (`HttpOnly`, `SameSite=Strict`), except
+  `/style.css`, `/pdfjs/` and `/opensearch.xml`, which hold nothing of the index. POST routes accept the header only.
+* `sindex ui` sets the cookie: it writes a form holding the token to `~/sindex-open.html` (mode 0600), the browser
+  posts it to `/login`, and the file is removed. The token is never on a command line or in an address.
+* `config.toml` and `index.db` are mode 0600, and the service creates its logs and status files the same way.
+* Not covered: `root`, and another user who listens on the port while the service is stopped. Cookies do not tell
+  ports apart, so another program on `127.0.0.1` that the user opens in the same browser receives the cookie too.
 
 The index contains the text of the files of every account on the PC, so reading it is the asset to protect. The
 service runs as LocalSystem and so does the indexer: `index.db` belongs to SYSTEM, and the app has no notion of a

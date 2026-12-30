@@ -23,6 +23,7 @@
   .field .bad { grid-column: 2 / 4; color: var(--danger); font-size: 12px; }
   textarea.tall { min-height: 13.5em; }
   .field.invalid input, .field.invalid textarea { outline: 2px solid var(--danger); }
+  .field[hidden] { display: none; }
   .field.wide { grid-template-columns: 1fr; }
   .field.wide > label { padding-top: 0; font-weight: 600; }
   .field.wide .bad { grid-column: 1; }
@@ -40,6 +41,8 @@
              margin: 0 -16px 16px; background: var(--bg); border-top: 1px solid var(--line); }
   #msg { font-size: 13px; }
   #msg.err { color: var(--danger); }
+  #unsaved { font-weight: 600; }
+  .tabs.pages button.unsaved:not(.err)::after { content: " \25CF"; font-size: 10px; color: var(--accent); }
   #msg.ok { color: var(--ok); }
   .kv { display: grid; grid-template-columns: 180px 1fr; gap: 4px 12px; font-size: 14px; margin: 6px 0 12px; }
   .kv dt { color: var(--muted); } .kv dd { margin: 0; word-break: break-all; }
@@ -126,7 +129,7 @@
 
   <section data-tab="index">
     <h2>What to index</h2>
-    <p class="lead">Windows, Program Files, ProgramData and the index folder itself are never indexed. Files that
+    <p class="lead">System folders and the folder of the index itself are never indexed. Files that
       are excluded here also disappear from the index at the next scan, which starts when you save.</p>
     <div id="f-roots"></div>
     <div id="f-text"></div>
@@ -166,7 +169,7 @@
       until then. The folder must be on a local drive: SQLite's write-ahead log does not work on network shares or
       removable drives.</p>
     <div class="acts">
-      <div class="act"><input id="dbFolder" placeholder="Folder, for example D:\sindex-data" spellcheck="false" style="flex:1 1 260px">
+      <div class="act"><input id="dbFolder" placeholder="Full path of a folder" spellcheck="false" style="flex:1 1 260px">
         <select id="dbMode">
           <option value="copy">Copy the data there</option>
           <option value="use">Use the data in that folder</option>
@@ -179,7 +182,7 @@
     <p class="lead">Like <code>du</code>: a folder counts everything below it. Its stored text is exact; its share of
       the index (word index, file list and the rest) is estimated from the text. Skipping a folder you never search
       makes the index smaller: its files leave the index at the next scan, which starts at once. Afterwards,
-      <i>Compact database</i> below gives the space back to Windows.</p>
+      <i>Compact database</i> below makes the file smaller.</p>
     <div class="use-bar">
       <nav class="crumbs" id="useCrumbs"></nav>
       <div class="tabs" id="useMode">
@@ -205,11 +208,11 @@
     <h2>Maintenance</h2>
     <div class="acts">
       <div class="act"><button type="button" class="plain" id="rebuildBtn">Rebuild everything</button>
-        <span>Reads every file under the indexed folders again. Takes as long as the first indexing did and writes as much.</span></div>
+        <span>Deletes the index, which frees its disk space, and reads every file again. Search finds a file only after it has been read again. Takes as long as the first indexing did and writes as much.</span></div>
       <div class="act"><button type="button" class="plain" id="optimizeBtn">Optimize search index</button>
         <span>Merges the index into one piece for faster searches. Writes about the size of the index to the disk once.</span></div>
       <div class="act"><button type="button" class="plain" id="vacuumBtn">Compact database</button>
-        <span>Gives the space of deleted files back to Windows. Needs free disk space as large as the database.</span></div>
+        <span>Makes the index file smaller by the space of deleted files. Needs free disk space as large as the database.</span></div>
       <div class="act"><input id="reindexPath" placeholder="File or folder to reindex" style="flex:1 1 260px">
         <button type="button" class="plain" id="reindexBtn" style="min-width:0">Reindex</button></div>
     </div>
@@ -217,6 +220,7 @@
   </section>
   <div class="savebar" id="savebar">
     <button type="button" id="save">Save changes</button>
+    <span id="unsaved" hidden>You have unsaved changes.</span>
     <span id="msg"></span>
   </div>
 
@@ -233,16 +237,16 @@ function toast(msg) {
 }
 
 const PRESET_INFO = {
-  background: ["Background", "gentlest: works half the time, Efficiency mode, low disk priority (about 22 s for 2,506 files on our test machine)"],
-  balanced: ["Balanced", "normal speed, still low disk priority (about 9 s)"],
-  fast: ["Fast", "full speed while the machine is otherwise idle (about 3.8 s)"],
+  background: ["Background", "gentlest: rests half the time or more, low disk priority"],
+  balanced: ["Balanced", "about twice as fast as Background, still low disk priority"],
+  fast: ["Fast", "uses all of the CPU that other programs leave free, and more memory: about 50 MB for each parsing process"],
   custom: ["Custom", "your own values, see Advanced"],
 };
 // container id -> { key: [label, hint] }; every key here is a setting the page can change
 const GROUPS = {
   "f-visible": {
     pause_on_battery: ["Pause on battery", "Stop indexing while the laptop runs on battery."],
-    pause_when_cpu_busy_percent: ["Pause when the CPU is busier than (%)", "Indexing resumes when it calms down. 0 = never pause."],
+    pause_when_cpu_busy_percent: ["Pause when other programs use more CPU than (%)", "Indexing resumes when they calm down; its own load does not count. 0 = never pause."],
   },
   "f-advanced": {
     efficiency_mode: ["Windows Efficiency mode", "Low clock speeds, efficiency cores. Makes indexing about 2x slower."],
@@ -253,7 +257,7 @@ const GROUPS = {
     duty_factor: ["Rest per work", "After working for t seconds, sleep this many times t. 1 = 50% duty."],
     read_mb_per_sec: ["Read speed cap (MB/s)", "Limits how fast files are read. 0 = off."],
     extract_workers: ["Parsing processes", "Files are parsed in parallel; each costs about 50 MB of RAM. 0 = in the indexer."],
-    recycle_after_files: ["Restart the indexer after (files)", "A fresh process gives memory back to Windows."],
+    recycle_after_files: ["Restart the indexer after (files)", "A fresh process gives memory back to the system."],
     recycle_rss_mb: ["... or when it grows past (MB)", "Also applies to each parsing process."],
     commit_every_files: ["Save to disk every (files)", "Bigger batches write less to the SSD."],
     commit_every_seconds: ["... or every (seconds)", "New files show up in search after a save."],
@@ -262,17 +266,17 @@ const GROUPS = {
   },
   "f-schedule": {
     schedule_windows: ["Only index during these hours", "One window per line, like 22:00-06:00 (it may pass midnight). Empty = at any time."],
-    rescan_hours: ["Full rescan every (hours)", "Only for drives without an NTFS change journal."],
-    usn_poll_seconds: ["Look for changes every (seconds)", "How often the NTFS change journal is read."],
+    rescan_hours: ["Full rescan every (hours)", "{rescan}"],
+    usn_poll_seconds: ["Look for changes every (seconds)", "{changes}"],
   },
   "f-search": {
     results_per_page: ["Files per page", "How many found files the search page shows at once. 0 = all of them on one page. Applies the next time the search page is opened."],
-    preview_enabled: ["File preview", "Show text, images, audio and PDF files in the search page. The service reads files as LocalSystem, so anyone on this computer who can open the page can then read whole indexed files, even those Windows would not let them open."],
+    preview_enabled: ["File preview", "Show text, images, audio and PDF files in the search page. {preview}"],
     search_complete_after_s: ["Search after you stop typing (s)",
       "Seconds without typing before the search starts by itself. 0 = only on Enter. Applies the next time the search page is opened."],
   },
   "f-roots": {
-    roots: ["Folders to index", "Tick the folders to index; browse into a folder with its name or arrow. Until you choose, all local drives are listed and indexed."],
+    roots: ["Folders to index", "Tick the folders to index; browse into a folder with its name or arrow. Until you choose, the default is listed and indexed: {default}."],
   },
   "f-text": {
     text_extensions: ["File types to read as text",
@@ -293,7 +297,7 @@ const GROUPS = {
   },
   "f-globs": {
     exclude_globs: ["Files and folders to skip anywhere",
-      "One per line. A name (node_modules), or a pattern for names (.*, tmp*, *.bak), skips every file and folder with such a name. With a backslash it is a pattern for the whole path (*\\.ssh\\*, D:\\Private\\*). * is any text, ? one character."],
+      "One per line. A name (node_modules), or a pattern for names (.*, tmp*, *.bak), skips every file and folder with such a name. {paths} * is any text, ? one character."],
   },
   "f-exts": {
     exclude_extensions: ["File types to skip", "Like env pem msi*, separated by spaces, commas or lines; * and ? are wildcards. Good for keys and secrets."],
@@ -308,7 +312,6 @@ const GROUPS = {
 const KEYS = Object.values(GROUPS).flatMap(g => Object.keys(g));
 const PICKERS = ["roots", "exclude_paths"];  // lists of folders, chosen in a folder browser
 const TALL = ["exclude_globs", "exclude_extensions", "text_extensions"];  // these boxes are equally tall
-const PRESET_KEYS = ["efficiency_mode", "background_io", "duty_factor", "read_mb_per_sec", "cpu_rate_percent"];
 
 let state = null;  // what GET /api/settings returned
 
@@ -320,13 +323,29 @@ function fieldHtml(key, [label, hint]) {
   else if (spec.kind === "list") { input = `<textarea id="${id}" spellcheck="false" class="${TALL.includes(key) ? "tall" : ""}"></textarea>`; cls += " wide"; }
   else input = `<input type="number" id="${id}" ${spec.lo !== null ? `min="${spec.lo}"` : ""} ` +
                  `${spec.hi !== null ? `max="${spec.hi}"` : ""} step="${spec.kind === "int" ? 1 : "any"}">`;
-  return `<div class="${cls}" data-field="${key}"><label for="${id}">${esc(label)}</label>${input}` +
-         `<p class="hint">${esc(hint)}</p><div class="bad" hidden></div></div>`;
+  return `<div class="${cls}" data-field="${key}" ${state.unused.includes(key) ? "hidden" : ""}><label for="${id}">${esc(label)}</label>${input}` +
+         `<p class="hint">${esc(fillIn(hint))}</p><div class="bad" hidden></div></div>`;
+}
+const onWindows = () => sepOf(state.default_roots[0] || "\\") === "\\";
+function fillIn(hint) {  // what differs between the systems
+  return hint.replace("{default}", defaultPlace())
+    .replace("{rescan}", onWindows() ? "Only for drives without an NTFS change journal."
+      : state.unused.includes("usn_poll_seconds") ? "How often all folders are searched for new, changed and deleted files."
+        : "Only for folders whose changes are not reported, such as those on a network drive.")
+    .replace("{changes}", onWindows() ? "How often the NTFS change journal is read."
+      : "Changes are noted as they happen; this is how often they are handed to the indexer.")
+    .replace("{preview}", state.private ? "Only you can open the page."
+      : "The service reads files as LocalSystem, so anyone on this computer who can open the page can then read whole indexed files, even those Windows would not let them open.")
+    .replace("{paths}", onWindows() ? "With a backslash it is a pattern for the whole path (*\\.ssh\\*, D:\\Private\\*)."
+      : "With a slash it is a pattern for the whole path (*/.ssh/*, /home/you/private/*).");
+}
+function defaultPlace() {  // what is indexed while no folder is chosen
+  return onWindows() ? "all local drives" : "your home folder";
 }
 function setField(key, value) {
   const el = $("f_" + key), kind = state.specs[key].kind;
   if (PICKERS.includes(key)) {
-    // no roots set: the indexer takes every local drive, so the list shows them (and getField gives [] back
+    // no roots set: the indexer takes the default ones, so the list shows them (and getField gives [] back
     // while they are untouched, so that saving something else does not turn the default into a setting)
     pickers[key].items = [...(key === "roots" && !value.length ? state.default_roots : value)];
     renderPicker(key);
@@ -353,7 +372,7 @@ function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
 function currentPreset() {
   for (const [name, values] of Object.entries(state.presets))
-    if (PRESET_KEYS.every(k => getField(k) === values[k])) return name;
+    if (Object.keys(values).every(k => getField(k) === values[k])) return name;
   return "custom";
 }
 function showPreset() { const r = document.querySelector(`input[name=preset][value=${currentPreset()}]`); if (r) r.checked = true; }
@@ -365,13 +384,38 @@ function build() {
     $(container).innerHTML = Object.entries(fields).map(([k, v]) => fieldHtml(k, v)).join("");
   document.querySelectorAll("input[name=preset]").forEach(r => r.onchange = () => {
     const values = state.presets[r.value];
-    if (values) for (const k of PRESET_KEYS) setField(k, values[k]);
+    if (values) for (const k of Object.keys(values)) setField(k, values[k]);
     else showPreset();  // "Custom" is only what the fields say
   });
   document.querySelectorAll(".field input, .field textarea").forEach(i => i.oninput = i.onchange = () => { clearErrors(); showPreset(); });
   for (const key of PICKERS) buildPicker(key);
 }
-function fill() { for (const key of KEYS) setField(key, state.values[key]); showPreset(); }
+function fill() {
+  for (const key of KEYS) setField(key, state.values[key]);
+  for (const key of PICKERS) typedPath(key).value = "";
+  showPreset(); markSaved();
+}
+
+// ---- unsaved changes: shown beside the Save button and on the tabs, and asked about when leaving -----
+
+let saved = null;  // the fields as they were loaded or last saved; null until the page is filled
+const typedPath = (key) => $("f_" + key).querySelector(".pk-add input");  // a path typed but not added yet
+const snapshot = () => Object.fromEntries(KEYS.map(k => [k, getField(k)]));
+function unsavedKeys() {
+  return saved ? KEYS.filter(k => !same(getField(k), saved[k]) || (PICKERS.includes(k) && typedPath(k).value.trim())) : [];
+}
+function markSaved(fields) { saved = fields || snapshot(); showUnsaved(); }
+function showUnsaved() {
+  const keys = unsavedKeys(), tabs = new Set(keys.map(k => $("f_" + k).closest("section").dataset.tab));
+  $("unsaved").hidden = !keys.length;
+  if (keys.length && !$("msg").classList.contains("err")) message("", "");  // "Applied." is about the changes before
+  document.querySelectorAll("#pages button").forEach(b => b.classList.toggle("unsaved", tabs.has(b.dataset.tab)));
+}
+document.addEventListener("input", showUnsaved);
+document.addEventListener("change", showUnsaved);
+window.addEventListener("beforeunload", (e) => {
+  if (unsavedKeys().length) { e.preventDefault(); e.returnValue = ""; }  // the browser asks, in its own words
+});
 
 function clearErrors() {
   document.querySelectorAll(".field").forEach(f => { f.classList.remove("invalid"); f.querySelector(".bad").hidden = true; });
@@ -391,8 +435,9 @@ function showTab(name) {
 document.querySelectorAll("#pages button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
 function message(text, kind) { const m = $("msg"); m.textContent = text; m.className = kind || ""; }
 
+const fetchSettings = () => fetch("/api/settings").then(r => r.json());
 async function load() {
-  state = await fetch("/api/settings").then(r => r.json());
+  state = await fetchSettings();
   if (!$("presets").children.length) build();
   fill();
 }
@@ -407,18 +452,20 @@ async function post(path, body) {
 
 async function save() {
   clearErrors();
-  const changes = {};
+  for (const key of PICKERS) addTyped(key);  // typed, but Add was not pressed
+  const changes = {}, before = saved, now = snapshot();
   for (const key of KEYS) {
     const value = getField(key);
     if (typeof value === "number" && Number.isNaN(value)) { showErrors({ [key]: "enter a number" }); return; }
     if (!same(value, state.values[key])) changes[key] = value;
   }
-  if (!Object.keys(changes).length) { message("Nothing changed.", ""); return; }
+  if (!Object.keys(changes).length) { markSaved(); message("Nothing changed.", ""); return; }
   message("Saving…", "");
   const { ok, data } = await post("/api/settings", { changes });
   if (!ok) { showErrors(data.errors || {}, data.error); return; }
+  markSaved(now);
   message("Saved. Restarting the indexer…", "ok");
-  setTimeout(confirmApplied, 2500);
+  setTimeout(() => confirmApplied(before), 2500);
 }
 
 function showErrors(errors, fallback) {
@@ -434,18 +481,21 @@ function showErrors(errors, fallback) {
   message(keys.length ? "Not saved: fix the marked values." : "Not saved: " + (fallback || Object.values(errors).join("; ")), "err");
 }
 
-async function confirmApplied() {
+async function confirmApplied(before) {
   const s = await fetch("/api/status").then(r => r.json()).catch(() => null);
   const err = s && s.supervisor && s.supervisor.settings_error;
-  if (err) { message("Not applied: " + err, "err"); return; }
-  message("Applied.", "ok");
-  load(); refresh();
+  if (err) { markSaved(before); message("Not applied: " + err, "err"); return; }
+  if (unsavedKeys().length) state = await fetchSettings();  // changed again meanwhile: leave the fields alone
+  else { await load(); message("Applied.", "ok"); }
+  refresh();
 }
 
 // ---- folder picker: a browser on the left, the chosen folders on the right ------------------------
 
 const pickers = Object.fromEntries(PICKERS.map(k => [k, { items: [], cwd: "", parent: null }]));
-const pathKey = (p) => p.replace(/\\+$/, "").toLowerCase();  // Windows paths are not case sensitive
+const sepOf = (p) => p.includes("\\") ? "\\" : "/";
+// Windows paths are not case sensitive, Linux paths are
+const pathKey = (p) => sepOf(p) === "\\" ? p.replace(/\\+$/, "").toLowerCase() : p.replace(/(?!^)\/+$/, "");
 
 function buildPicker(key) {
   const el = $("f_" + key);
@@ -455,10 +505,15 @@ function buildPicker(key) {
     `<div class="pk-add"><input placeholder="or type a full path" spellcheck="false"><button type="button" class="plain">Add</button></div></div>`;
   el.querySelector(".pk-up").onclick = () => { if (pickers[key].parent !== null) browse(key, pickers[key].parent); };
   const input = el.querySelector(".pk-add input");
-  const add = () => { const v = input.value.trim(); if (v) { toggle(key, v, true); input.value = ""; } };
-  el.querySelector(".pk-add button").onclick = add;
-  input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
+  el.querySelector(".pk-add button").onclick = () => addTyped(key);
+  input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addTyped(key); } };
   browse(key, "");
+}
+
+function addTyped(key) {
+  const input = typedPath(key), path = input.value.trim();
+  input.value = "";
+  if (path) toggle(key, path, true);
 }
 
 async function browse(key, path) {
@@ -488,18 +543,18 @@ function toggle(key, path, on) {
   const items = pickers[key].items, at = items.findIndex(i => pathKey(i) === pathKey(path));
   if (on && at < 0) items.push(path);
   if (!on && at >= 0) items.splice(at, 1);
-  clearErrors(); renderPicker(key);
+  clearErrors(); renderPicker(key); showUnsaved();
 }
 
 function renderPicker(key) {
   const el = $("f_" + key), items = pickers[key].items, list = el.querySelector(".pk-list");
   if (!el.querySelector(".pk-title")) return;  // not built yet
   const byDefault = key === "roots" && usingDefaultRoots();
-  el.querySelector(".pk-title").textContent = `Chosen (${items.length})` + (byDefault ? ": all local drives, the default" : "");
+  el.querySelector(".pk-title").textContent = `Chosen (${items.length})` + (byDefault ? `: ${defaultPlace()}, the default` : "");
   list.innerHTML = "";
   if (!items.length) {
     const d = document.createElement("div"); d.className = "pk-empty";
-    d.textContent = key === "roots" ? "Nothing chosen: saving this indexes all local drives." : "Nothing chosen."; list.append(d);
+    d.textContent = key === "roots" ? `Nothing chosen: saving this indexes ${defaultPlace()}.` : "Nothing chosen."; list.append(d);
   }
   for (const path of items) {
     const row = document.createElement("div"); row.className = "pk-row chosen";
@@ -568,7 +623,7 @@ async function refresh() {
   const idx = s && s.index;
   if (idx) {
     $("dataDir").textContent = idx.data_dir;
-    const dbFolder = idx.db_path.slice(0, idx.db_path.lastIndexOf("\\"));
+    const dbFolder = idx.db_path.slice(0, idx.db_path.lastIndexOf(sepOf(idx.db_path)));
     const elsewhere = pathKey(dbFolder) !== pathKey(idx.data_dir);  // db_dir in config.toml puts the index apart
     $("dbPath").textContent = idx.db_path; $("dbPath").hidden = $("dbPathLabel").hidden = !elsewhere;
     $("dbSize").textContent = idx.db_mb.toLocaleString() + " MB";
@@ -587,7 +642,7 @@ async function refresh() {
 const use = { loaded: false, path: "", anywhere: false };
 
 function excluded(path) {  // skipped already, itself or a folder above it
-  return (state ? state.values.exclude_paths : []).some(p => pathKey(path) === pathKey(p) || pathKey(path).startsWith(pathKey(p) + "\\"));
+  return (state ? state.values.exclude_paths : []).some(p => pathKey(path) === pathKey(p) || pathKey(path).startsWith(pathKey(p) + sepOf(p)));
 }
 
 async function loadUsage() {
@@ -608,7 +663,7 @@ async function loadUsage() {
   if (use.anywhere) crumbs.textContent = "All folders, biggest first";
   else {
     step("This computer", "");
-    res.chain.forEach((p, i) => { crumbs.append(" \u203a "); step(i ? p.slice(p.lastIndexOf("\\") + 1) : p, p); });
+    res.chain.forEach((p, i) => { crumbs.append(" \u203a "); step(i ? p.slice(p.lastIndexOf(sepOf(p)) + 1) : p, p); });
   }
 
   const rows = res.rows.map(r => ({ ...r, drill: !use.anywhere }));
@@ -655,12 +710,13 @@ async function loadUsage() {
 async function skipFolder(r) {
   const ask = `Leave ${r.path} out of the index?\n\n${r.files.toLocaleString()} files with ${fmtSize(r.text_bytes)} of text ` +
     `(about ${fmtSize(r.index_bytes)} of the index)` + (r.names ? ` and ${r.names.toLocaleString()} names` : "") +
-    " will no longer be found. The indexer restarts and removes them; Compact database afterwards gives the space back to Windows.";
+    " will no longer be found. The indexer restarts and removes them; Compact database afterwards makes the index file smaller.";
   if (!confirm(ask)) return;
   const exclude = [...state.values.exclude_paths, r.path];
   const { ok, data } = await post("/api/settings", { changes: { exclude_paths: exclude } });
   if (!ok) { toast("Not saved: " + (data.error || Object.values(data.errors || {}).join("; "))); return; }
   state.values.exclude_paths = exclude;
+  if (saved) saved.exclude_paths = [...saved.exclude_paths, r.path];
   toggle("exclude_paths", r.path, true);  // the list on What to index, without touching other unsaved edits
   toast("Skipped; the indexer restarts and removes its files");
   loadUsage();
@@ -676,7 +732,7 @@ async function request(path, body, done, confirmText) {
   setTimeout(refresh, 1500);
 }
 $("rebuildBtn").onclick = () => request("/api/rebuild", {}, "Rebuild queued",
-  "Read every indexed file again? This takes as long as the first indexing and writes as much to the disk.");
+  "Delete the whole index and read every file again? Until that is done, search finds only the files read so far. It takes as long as the first indexing and writes as much to the disk. Your files and settings are not touched.");
 $("optimizeBtn").onclick = () => request("/api/maintenance", { action: "optimize" }, "Optimize queued (runs when the queue is empty)");
 $("vacuumBtn").onclick = () => request("/api/maintenance", { action: "vacuum" }, "Compacting queued (runs when the queue is empty)",
   "Compact the database? It needs free disk space as large as the database and cannot be interrupted, so do not stop the service meanwhile.");

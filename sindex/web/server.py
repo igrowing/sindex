@@ -23,19 +23,20 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from html import escape as html_escape
 from html import unescape as html_unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
 import regex
 
-from .. import config, control, datadir, db
+from .. import config, control, datadir, db, platform
 from ..config import Config
 from ..extract import NotText, file_ext
+from ..platform import default_roots
 from ..search import Found, file_path, find, is_slow, listed_path, present, search
-from ..usn import fixed_drives
 from . import preview
 
 log = logging.getLogger(__name__)
@@ -76,6 +77,8 @@ FILE_URL_TTL_S = 3600  # how long the address of a previewed image, sound or PDF
 SEND_TIMEOUT_S = 60.0
 PREVIEW_OFF = "File preview is turned off in Settings."
 # 'wasm-unsafe-eval' and the blob:/data: sources are for the PDF viewer (image decoders, pictures, fonts in a PDF)
+COOKIE_MAX_AGE = 400 * 86400  # s; browsers keep a cookie no longer than this
+PUBLIC_PATHS = frozenset({"/style.css", "/opensearch.xml"})  # they say nothing of the index
 PAGE_CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' "
             "'wasm-unsafe-eval'; img-src 'self' blob: data:; font-src 'self' data:")
 
@@ -344,6 +347,41 @@ class _Handler(BaseHTTPRequestHandler):
         port = self.server.cfg.web_port
         return self.headers.get("Host", "") in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
+    # -- who may ask -----------------------------------------------------
+
+    def _secret_ok(self, given: str) -> bool:
+        token = self.server.cfg.token
+        return bool(token) and hmac.compare_digest(given.encode(), token.encode())
+
+    def _cookie_name(self) -> str:
+        return f"sindex_{self.server.cfg.web_port}"
+
+    def _cookie(self) -> str:
+        # not http.cookies: the browser also sends what other programs on 127.0.0.1 have set, and one cookie it
+        # cannot parse hides all the others
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == self._cookie_name():
+                return unquote(value)
+        return ""
+
+    def _log_in(self, raw: bytes) -> None:
+        form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace")).items()}
+        if not self._secret_ok(form.get("token", "")):
+            return self._login_page(403)
+        target = form.get("next", "/")
+        if target != "/" and not target.startswith("/?"):
+            target = "/"
+        # a page that goes on, not a redirect: the browser holds a Strict cookie back on a redirect that began
+        # outside this site, as the file of `sindex ui` does
+        page = f'<!DOCTYPE html><meta http-equiv="refresh" content="0;url={html_escape(target)}"><title>sindex</title>'
+        cookie = (f"{self._cookie_name()}={quote(self.server.cfg.token, safe='')}; "
+                  f"Max-Age={COOKIE_MAX_AGE}; Path=/; HttpOnly; SameSite=Strict")
+        self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", {"Set-Cookie": cookie})
+
+    def _login_page(self, code: int) -> None:
+        self._send(code, (STATIC / "login.html").read_bytes(), "text/html; charset=utf-8")
+
     def _connect(self) -> sqlite3.Connection | None:
         path = self.server.cfg.db_path
         return db.connect(path, readonly=True) if path.exists() else None
@@ -355,6 +393,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(403, b"forbidden", "text/plain")
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if (platform.PRIVATE_WEB and url.path not in PUBLIC_PATHS and not url.path.startswith("/pdfjs/")
+                and not self._token_ok() and not self._secret_ok(self._cookie())):
+            if url.path.startswith("/api/"):
+                return self._json({"error": "not logged in: run `sindex ui`"}, 403)
+            return self._login_page(403)
         if url.path in PAGES:
             page = (STATIC / PAGES[url.path]).read_text(encoding="utf-8")
             page = page.replace("{{TOKEN}}", json.dumps(self.server.cfg.token)).replace("{{VERSION}}", config.VERSION)
@@ -377,7 +420,9 @@ class _Handler(BaseHTTPRequestHandler):
         if url.path == "/api/settings":
             data = config.public_settings(config.load(self.server.cfg.data_dir))
             # what the indexer takes for roots while none are set (Indexer.__init__); only shown, never saved
-            data["default_roots"] = fixed_drives()
+            data["default_roots"] = default_roots()
+            data["unused"] = sorted(platform.UNUSED_SETTINGS)
+            data["private"] = platform.PRIVATE_WEB
             return self._json(data)
         if url.path == "/api/health":
             return self._health(query)
@@ -416,8 +461,9 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         if not self._host_ok():
             return self._send(403, b"forbidden", "text/plain")
-        token = self.headers.get("X-Sindex-Token", "")
-        if not self.server.cfg.token or not hmac.compare_digest(token, self.server.cfg.token):
+        if platform.PRIVATE_WEB and urlsplit(self.path).path == "/login":
+            return self._log_in(raw)
+        if not self._token_ok():  # the header only: another site can make a browser send the cookie
             return self._json({"error": "bad token"}, 403)
         try:
             body = json.loads(raw or b"{}")
@@ -482,8 +528,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._json({"ok": True})
 
     def _token_ok(self) -> bool:
-        token = self.headers.get("X-Sindex-Token", "")
-        return bool(self.server.cfg.token) and hmac.compare_digest(token, self.server.cfg.token)
+        return self._secret_ok(self.headers.get("X-Sindex-Token", ""))
 
     def _preview_enabled(self) -> bool:
         return config.load(self.server.cfg.data_dir).preview_enabled  # as saved, no restart needed
@@ -806,7 +851,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(200, body.encode("utf-8"), "application/opensearchdescription+xml; charset=utf-8")
 
     def _rss_item(self, r: dict) -> str:
-        link = "file:///" + quote(r["path"].replace("\\", "/"), safe="/:")
+        link = "file:///" + quote(r["path"].replace("\\", "/"), safe="/:").lstrip("/")
         snippet = regex.sub(r"</?mark>", "", html_unescape(r["snippet"])) if r["snippet"] else ""
         modified = size = ""  # a file listed by name that has gone from the disk has neither
         if r["mtime"] is not None:

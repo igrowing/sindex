@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sindex"
-version = "0.3.3"
-description = "Low-footprint full-text indexing service for Windows"
+version = "0.4.6"
+description = "Low-footprint full-text indexing service"
 requires-python = ">=3.12"
 dependencies = [
     "charset-normalizer>=3.3",
     "Pillow>=10.0",  # header-only EXIF/XMP/IPTC reads for image metadata; never calls .load()
     "pymediainfo>=6.1",  # container tags for video metadata; needs MediaInfo.dll, bundled in the Windows wheel
     "pypdf[cryptodome]>=4.0",  # cryptodome: AES-encrypted PDFs (+1.6 MB RAM; the `crypto` extra costs +3.4 MB)
-    "pywin32>=306",
+    "pywin32>=306; sys_platform == 'win32'",
     "regex>=2023.12",  # name-search patterns: unlike the stdlib re it can stop a runaway match (timeout=)
 ]
 
@@ -31,6 +31,7 @@ include = ["sindex*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+faulthandler_timeout = 45  # a test that hangs shows where
 # deprecated APIs are fixed, not suppressed
 filterwarnings = ["error::DeprecationWarning"]
 

@@ -5,6 +5,8 @@ import regex
 
 from sindex import config
 
+from .conftest import local
+
 
 def test_template_has_a_placeholder_for_every_setting_and_no_other():
     placeholders = set(regex.findall(r"^\w+ = \{(\w+)\}$", config.CONFIG_TEMPLATE, flags=regex.MULTILINE))
@@ -17,7 +19,7 @@ def test_every_editable_setting_is_a_config_field():
 
 
 def test_presets_and_fresh_install_values_pass_validation():
-    for values in [*config.THROTTLE_PRESETS.values(), config.FRESH_INSTALL]:
+    for values in [*config.throttle_presets().values(), config.FRESH_INSTALL]:
         assert config.validate_changes(values) == values
 
 
@@ -89,18 +91,18 @@ def test_every_bad_key_is_reported_at_once():
 
 def test_values_are_converted_to_their_type():
     checked = config.validate_changes({"duty_factor": 1, "extract_workers": 2.0, "memory_limit_mb": 0,
-                                       "roots": [" D:\\Docs "]})
-    assert checked == {"duty_factor": 1.0, "extract_workers": 2, "memory_limit_mb": 0, "roots": ["D:\\Docs"]}
+                                       "roots": [" " + local("D:\\Docs") + " "]})
+    assert checked == {"duty_factor": 1.0, "extract_workers": 2, "memory_limit_mb": 0, "roots": [local("D:\\Docs")]}
     assert isinstance(checked["duty_factor"], float) and isinstance(checked["extract_workers"], int)
 
 
 def test_apply_writes_the_changes_and_keeps_the_rest(tmp_path):
     before = config.load(tmp_path)
 
-    after = config.apply(tmp_path, {"duty_factor": 0.5, "roots": ["D:\\Docs"]})
+    after = config.apply(tmp_path, {"duty_factor": 0.5, "roots": [local("D:\\Docs")]})
 
     loaded = config.load(tmp_path)
-    assert (loaded.duty_factor, loaded.roots) == (0.5, ["D:\\Docs"]) == (after.duty_factor, after.roots)
+    assert (loaded.duty_factor, loaded.roots) == (0.5, [local("D:\\Docs")]) == (after.duty_factor, after.roots)
     assert loaded.token == before.token and loaded.sqlite_cache_mb == before.sqlite_cache_mb
     assert config.load(tmp_path / "x").duty_factor == 0.1  # unrelated data directories are unaffected
 
@@ -129,10 +131,26 @@ def test_apply_keeps_the_previous_file_as_backup(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_all_presets_set_the_same_keys():
+    # otherwise going back from "fast" would leave its many workers behind
+    keys = [set(values) for values in config.throttle_presets().values()]
+    assert keys[0] == keys[1] == keys[2] and "extract_workers" in keys[0]
+
+
+@pytest.mark.parametrize("cpus,gigabytes,expected", [
+    (8, 16, 7),  # one CPU is left for the indexer
+    (64, 128, 16),  # what the setting allows at most
+    (16, 8, 8),  # 8 x 250 MB is a quarter of 8 GB
+    (2, 16, 3), (8, 1, 3),  # never slower than the other presets
+])
+def test_fast_uses_as_many_workers_as_the_machine_can_take(cpus, gigabytes, expected):
+    assert config.fast_workers(cpus, gigabytes * 1024**3, 250) == expected
+
+
 def test_detect_preset(tmp_path):
     cfg = config.load(tmp_path)
-    assert config.detect_preset(cfg) == "custom"  # a fresh install is faster than "fast" and uses no CPU cap
-    for name, values in config.THROTTLE_PRESETS.items():
+    assert config.detect_preset(cfg) == "custom"  # a fresh install is between "balanced" and "fast"
+    for name, values in config.throttle_presets().items():
         for key, value in values.items():
             setattr(cfg, key, value)
         assert config.detect_preset(cfg) == name
@@ -153,6 +171,7 @@ def test_detect_preset(tmp_path):
     ("schedule_windows", ["22:00-06:00", "7:30 - 9:05"], ["22:00-06:00", "07:30-09:05"]),
 ])
 def test_list_entries_are_normalized(key, given, expected):
+    given, expected = [local(g) for g in given], [local(e) for e in expected]
     assert config.validate_changes({key: given}) == {key: expected}
 
 

@@ -144,7 +144,7 @@ def _name_condition(groups: list[list[Term]], negatives: list[Term], *, name: st
     The words are compared without case and accents unless `case_sensitive` (then exactly as typed, with
     GLOB). `*` and `?` inside a word are wildcards.
     """
-    path = f"d.path || '\\' || {name}"
+    path = f"d.path || '{os.sep}' || {name}"
     if case_sensitive:
         test = f"({path}) GLOB ?"
 
@@ -548,8 +548,9 @@ def _place_condition(path: str | None, exts: list[str] | None, *, table: str) ->
     if path:
         root = os.path.normpath(path)
         # the folders are picked once, not compared again for every file in them
-        where.append(f"{table}.dir_id IN (SELECT id FROM dirs WHERE path = ? OR path LIKE ? ESCAPE '^')")
-        params += [root, db.like_under(root)]
+        condition, root_params = db.under("path", root)
+        where.append(f"{table}.dir_id IN (SELECT id FROM dirs WHERE {condition})")
+        params += root_params
     if exts:
         where.append("(" + " OR ".join(f"{table}.name LIKE ? ESCAPE '^'" for _ in exts) + ")")
         params += ["%." + e.lower().lstrip(".").replace("^", "^^").replace("%", "^%").replace("_", "^_")
@@ -845,7 +846,7 @@ def find(conn: sqlite3.Connection, query: str, path: str | None = None, exts: li
                 conn.create_function("sindex_re", 1, path_matches, deterministic=True)
 
                 def name_condition(name: str) -> tuple[str, list[str]]:
-                    return f"sindex_re(d.path || ? || {name})", ["\\"]
+                    return f"sindex_re(d.path || ? || {name})", [os.sep]
             else:
                 conn.create_function("sindex_key", 1, _name_key, deterministic=True)
 

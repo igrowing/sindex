@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sindex</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <p>This search is private to the user it belongs to.</p>
+  <p>Run <code>sindex ui</code> once to open it in this browser, or paste the <code>token</code> from your
+     <code>config.toml</code> here:</p>
+  <form method="post" action="/login">
+    <input type="password" name="token" autofocus required>
+    <button>Open</button>
+  </form>
+</body>
+</html>

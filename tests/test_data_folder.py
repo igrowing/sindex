@@ -16,7 +16,7 @@ from .conftest import call
 def home(tmp_path, monkeypatch):
     """A machine whose bootstrap folder is empty: the data folder is the one the pointer file decides."""
     monkeypatch.delenv("SINDEX_HOME", raising=False)
-    monkeypatch.setenv("ProgramData", str(tmp_path / "PD"))
+    monkeypatch.setattr(config, "data_root", lambda: tmp_path / "PD" / "sindex")
     return config.load(config.default_data_dir())
 
 

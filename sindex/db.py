@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from pathlib import Path
 
 from .extract import MediaFields
+from .paths import CASE_SENSITIVE, COLLATION, with_sep
+from .platform import is_local_folder
 from .textnorm import BIGRAM_SEP, RUN_END, RUN_START
-from .usn import is_local_folder
 
 log = logging.getLogger(__name__)
 
@@ -41,10 +43,10 @@ CHUNK_BITS = 16
 # A folder path is stored once, in `dirs`; files and names refer to it by number. With the path in every file row,
 # and again in the index on (path, name), the paths were most of the size of those tables. `names` holds the files
 # whose content is not read (index_all_names), with only what a search in names needs: no row id, size or date.
-_FILES_COLUMNS = """
+_FILES_COLUMNS = f"""
     id INTEGER PRIMARY KEY,
     dir_id INTEGER NOT NULL,     -- dirs.id
-    name TEXT NOT NULL COLLATE NOCASE,
+    name TEXT NOT NULL COLLATE {COLLATION},
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     status TEXT NOT NULL,        -- ok | truncated | empty | binary | too_big | error | indexing
@@ -54,15 +56,21 @@ _FILES_COLUMNS = """
     text_bytes INTEGER           -- stored text (UTF-8 bytes); NULL while indexing and until measured (schema < 3)
 """
 _FILES_PLACE = "CREATE UNIQUE INDEX IF NOT EXISTS files_place ON files (dir_id, name)"
-_DIRS = """CREATE TABLE IF NOT EXISTS dirs (
+_DIRS = f"""CREATE TABLE IF NOT EXISTS dirs (
     id INTEGER PRIMARY KEY,
-    path TEXT NOT NULL COLLATE NOCASE UNIQUE
+    path TEXT NOT NULL COLLATE {COLLATION} UNIQUE
 )"""
-_NAMES = """CREATE TABLE IF NOT EXISTS names (
+_NAMES = f"""CREATE TABLE IF NOT EXISTS names (
     dir_id INTEGER NOT NULL,     -- dirs.id
-    name TEXT NOT NULL COLLATE NOCASE,
+    name TEXT NOT NULL COLLATE {COLLATION},
     PRIMARY KEY (dir_id, name)
 ) WITHOUT ROWID"""
+
+_CHUNKS = f"""CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
+    body,
+    source UNINDEXED,            -- text | meta | ocr
+    tokenize = "unicode61 remove_diacritics 2 separators '{BIGRAM_SEP}{RUN_START}{RUN_END}'"
+)"""
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -74,14 +82,10 @@ CREATE TABLE IF NOT EXISTS files ({_FILES_COLUMNS});
 
 {_NAMES};
 
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
-    body,
-    source UNINDEXED,            -- text | meta | ocr
-    tokenize = "unicode61 remove_diacritics 2 separators '{BIGRAM_SEP}{RUN_START}{RUN_END}'"
-);
+{_CHUNKS};
 
 CREATE TABLE IF NOT EXISTS queue (
-    path TEXT NOT NULL COLLATE NOCASE,
+    path TEXT NOT NULL COLLATE {COLLATION},
     stage TEXT NOT NULL,
     priority INTEGER NOT NULL,
     reason TEXT,
@@ -132,12 +136,15 @@ def check_index_file(path: Path) -> None:
         try:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             version = get_meta(conn, "schema_version") if "meta" in tables else None
+            collation = get_meta(conn, "path_collation", "NOCASE") if "meta" in tables else None
         finally:
             conn.close()
     except sqlite3.DatabaseError as e:  # not a database at all, damaged, or locked for good
         raise DbLocationError(f"{path} cannot be read as an index: {e}") from e
     if not _INDEX_TABLES <= tables or version is None:
         raise DbLocationError(f"{path} is a database, but not an index of sindex")
+    if collation != COLLATION:
+        raise DbLocationError(f"{path} was made on another operating system; delete it to build a new one")
     if not isinstance(version, int) or version > SCHEMA_VERSION:
         raise DbLocationError(f"{path} was made by a newer sindex (schema {version}, this one reads {SCHEMA_VERSION})")
 
@@ -184,6 +191,7 @@ def init(conn: sqlite3.Connection) -> None:
         _migrate_to_v3(conn)
     conn.executescript(SCHEMA)
     conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+    conn.execute("INSERT OR IGNORE INTO meta VALUES ('path_collation', ?)", (json.dumps(COLLATION),))
 
 
 def _migrate_to_v2(conn: sqlite3.Connection) -> None:
@@ -304,10 +312,11 @@ def drop_dir_if_empty(conn: sqlite3.Connection, dir_id: int) -> None:
 
 def drop_empty_dirs(conn: sqlite3.Connection, top: str) -> int:
     """Forget the folders at and below `top` that no longer hold an indexed or listed file."""
+    condition, params = under("path", top)
     return conn.execute(
-        """DELETE FROM dirs WHERE (path = ? OR path LIKE ? ESCAPE '^')
-           AND NOT EXISTS (SELECT 1 FROM files WHERE dir_id = dirs.id)
-           AND NOT EXISTS (SELECT 1 FROM names WHERE dir_id = dirs.id)""", (top, like_under(top))).rowcount
+        f"""DELETE FROM dirs WHERE {condition}
+            AND NOT EXISTS (SELECT 1 FROM files WHERE dir_id = dirs.id)
+            AND NOT EXISTS (SELECT 1 FROM names WHERE dir_id = dirs.id)""", params).rowcount
 
 
 def list_name(conn: sqlite3.Connection, dir_id: int, name: str) -> None:
@@ -331,7 +340,28 @@ def delete_file(conn: sqlite3.Connection, file_id: int) -> None:
     conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
 
 
+def clear(conn: sqlite3.Connection) -> None:
+    """Forget every file, folder and queued job; the caller holds the transaction. `meta` and `volumes` stay.
+
+    The table of the text is dropped, not emptied: FTS5 only marks deleted entries, and those would stay in the
+    index until it is merged. The pages become free space; the file only shrinks with a VACUUM.
+    """
+    conn.execute("DROP TABLE chunks")
+    conn.execute(_CHUNKS)
+    for table in ("media", "files", "names", "dirs", "queue"):  # media first: it refers to files
+        conn.execute(f"DELETE FROM {table}")
+
+
 def like_under(root: str) -> str:
     """LIKE pattern (ESCAPE '^') matching directories strictly below `root`."""
     escaped = root.replace("^", "^^").replace("%", "^%").replace("_", "^_")
-    return escaped + ("%" if escaped.endswith("\\") else "\\%")
+    return with_sep(escaped) + "%"
+
+
+def under(column: str, root: str) -> tuple[str, list[str]]:
+    """SQL condition and its parameters: the folder in `column` is `root` or below it."""
+    if CASE_SENSITIVE:  # LIKE would ignore case; a range does not, and it uses the index
+        base = with_sep(root)
+        return (f"({column} = ? OR ({column} >= ? AND {column} < ?))",
+                [root, base, base[:-1] + chr(ord(os.sep) + 1)])
+    return f"({column} = ? OR {column} LIKE ? ESCAPE '^')", [root, like_under(root)]

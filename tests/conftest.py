@@ -1,6 +1,9 @@
 import json
+import os
+import re
 import socket
 import struct
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -9,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from sindex import config
+from sindex import config, platform
 from sindex.extract import Context
 from sindex.throttle import Throttle
 from sindex.web.server import WebServer
@@ -22,6 +25,29 @@ from sindex.web.server import WebServer
 #   ffmpeg -f lavfi -i color=c=green:s=16x16:d=0.04 -metadata location="+40.6892-074.0445/" \
 #     -pix_fmt yuv420p -frames:v 1 -f mov sample_gps.mov
 FIXTURES = Path(__file__).parent / "fixtures"
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="tests Windows itself")
+
+if sys.platform != "win32":
+    # these test Windows itself: the change journal, the desktop of the logged-on user, the service manager
+    collect_ignore = ["test_service_install.py", "test_usersession.py", "test_usn.py"]
+
+
+def local(text: str) -> str:
+    r"""A path or pattern written the Windows way, as this system writes it: "D:\Docs" is /D/Docs elsewhere."""
+    if os.sep == "\\":
+        return text
+    return re.sub(r"^([A-Za-z]):", r"/\1", text.replace("\\", "/"))
+
+
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path_factory, monkeypatch):
+    """On Linux and macOS the default data folder and the service files are in the home folder: a test must never
+    reach the real one."""
+    if sys.platform != "win32":
+        home = tmp_path_factory.mktemp("home")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_DATA_HOME", str(home / "share"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
 
 
 @pytest.fixture
@@ -29,10 +55,17 @@ def cfg(tmp_path: Path) -> config.Config:
     c = config.load(tmp_path / "data")
     c.duty_factor = 0
     c.read_mb_per_sec = 0
+    c.cpu_rate_percent = 0
     c.pause_on_battery = False
     c.pause_when_cpu_busy_percent = 0
     c.extract_workers = 0  # parse in the test process; the tests of the worker pool ask for processes
     return c
+
+
+@pytest.fixture(autouse=True)
+def _open_web(monkeypatch):
+    """The web tests ask without logging in, as on Windows. test_private_web.py turns the login on."""
+    monkeypatch.setattr(platform, "PRIVATE_WEB", False)
 
 
 @pytest.fixture

@@ -10,6 +10,8 @@ import regex
 
 from .config import Config
 from .extract import file_ext, kind_of, lists_name_only
+from .paths import fold, native, with_sep
+from .platform import file_attributes
 
 A_HIDDEN = stat.FILE_ATTRIBUTE_HIDDEN
 A_SYSTEM = stat.FILE_ATTRIBUTE_SYSTEM
@@ -25,19 +27,15 @@ SKIP_FILE_ATTRS = A_SYSTEM | A_REPARSE | A_OFFLINE | A_RECALL_ON_OPEN | A_RECALL
 def norm(path: str) -> str:
     path = os.path.normpath(os.path.abspath(path))
     if len(path) == 2 and path[1] == ":":
-        path += "\\"
+        path += os.sep
     return path
 
 
-def _with_sep(path: str) -> str:
-    return path if path.endswith("\\") else path + "\\"
-
-
 def dedupe_roots(roots: list[str]) -> list[str]:
-    roots = sorted({norm(r) for r in roots}, key=lambda r: (len(r), r.lower()))
+    roots = sorted({norm(r) for r in roots}, key=lambda r: (len(r), fold(r)))
     kept: list[str] = []
     for r in roots:
-        if not any(r.lower().startswith(_with_sep(k).lower()) for k in kept):
+        if not any(fold(r).startswith(fold(with_sep(k))) for k in kept):
             kept.append(r)
     return kept
 
@@ -53,12 +51,12 @@ def compile_globs(patterns: list[str]) -> tuple[frozenset[str], list[regex.Patte
     by_name: list[regex.Pattern] = []
     by_path: list[regex.Pattern] = []
     for pattern in patterns:
-        pattern = pattern.replace("/", "\\")
-        if not regex.search(r"[*?\[\\]", pattern):
+        pattern = native(pattern)
+        if not regex.search(r"[*?\[]", pattern) and os.sep not in pattern:
             names.add(pattern.lower())
         else:
             compiled = regex.compile(fnmatch.translate(pattern), regex.IGNORECASE)
-            (by_path if "\\" in pattern else by_name).append(compiled)
+            (by_path if os.sep in pattern else by_name).append(compiled)
     return frozenset(names), by_name, by_path
 
 
@@ -68,20 +66,20 @@ class PathFilter:
     def __init__(self, cfg: Config, roots: list[str]) -> None:
         self.cfg = cfg
         self.roots = dedupe_roots(roots)
-        self._root_prefixes = [_with_sep(r).lower() for r in self.roots]
-        self._excluded = [_with_sep(norm(p)).lower() for p in cfg.builtin_exclude_paths() + cfg.exclude_paths]
+        self._root_prefixes = [fold(with_sep(r)) for r in self.roots]
+        self._excluded = [fold(with_sep(norm(p))) for p in cfg.builtin_exclude_paths() + cfg.exclude_paths]
         self._names, self._name_globs, self._path_globs = compile_globs(cfg.exclude_globs)
         self._hidden_cache: dict[str, bool] = {}
 
     def root_of(self, path: str) -> str | None:
-        low = _with_sep(path).lower()
+        low = fold(with_sep(path))
         for root, prefix in zip(self.roots, self._root_prefixes, strict=True):
             if low.startswith(prefix):
                 return root
         return None
 
     def _excluded_prefix(self, path: str) -> bool:
-        low = _with_sep(path).lower()
+        low = fold(with_sep(path))
         return any(low.startswith(p) for p in self._excluded)
 
     def _glob_excluded(self, path: str, name: str, *, is_dir: bool) -> bool:
@@ -90,7 +88,7 @@ class PathFilter:
         if not self._path_globs:
             return False
         # a folder also matches with its closing backslash, so that "*\.ssh\*" excludes the .ssh folder itself
-        candidates = (path, path + "\\") if is_dir else (path,)
+        candidates = (path, path + os.sep) if is_dir else (path,)
         return any(g.match(c) for g in self._path_globs for c in candidates)
 
     def skip_dir_entry(self, path: str, name: str, attrs: int) -> bool:
@@ -113,7 +111,7 @@ class PathFilter:
         cached = self._hidden_cache.get(path)
         if cached is None:
             try:
-                attrs = os.stat(path, follow_symlinks=False).st_file_attributes
+                attrs = file_attributes(os.stat(path, follow_symlinks=False), os.path.basename(path))
                 cached = bool(attrs & (A_HIDDEN | A_REPARSE))
             except OSError:
                 cached = False
@@ -127,10 +125,10 @@ class PathFilter:
         root = self.root_of(path)
         if root is None or self._excluded_prefix(path):
             return True
-        rel = path[len(root):].strip("\\")
+        rel = path[len(root):].strip(os.sep)
         if not rel:
             return False
-        parts = rel.split("\\")
+        parts = rel.split(os.sep)
         globs = bool(self._names or self._name_globs or self._path_globs)
         if globs or not self.cfg.index_hidden:
             current = root

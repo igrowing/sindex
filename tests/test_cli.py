@@ -1,6 +1,5 @@
 import sys
 import uuid
-import winreg
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -8,6 +7,11 @@ import pytest
 import regex
 
 from sindex import cli, db
+
+from .conftest import windows_only
+
+if sys.platform == "win32":
+    import winreg
 
 
 def test_index_command_recycles_in_fresh_processes(tmp_path):
@@ -34,6 +38,7 @@ def test_index_command_recycles_in_fresh_processes(tmp_path):
     assert len(pids) >= 3, f"10 files with a recycle every 3 should take at least 3 processes, saw {pids}"
 
 
+@windows_only
 def test_shortcuts_are_created_in_every_folder_and_removed_again(tmp_path):
     desktop, menu = tmp_path / "Desktop", tmp_path / "Start Menu" / "Programs"  # the second does not exist yet
 
@@ -49,6 +54,7 @@ def test_shortcuts_are_created_in_every_folder_and_removed_again(tmp_path):
     assert not any(s.exists() for s in made)
 
 
+@windows_only
 def test_shortcut_folders_are_the_all_users_desktop_and_start_menu(monkeypatch, tmp_path):
     monkeypatch.setenv("PUBLIC", str(tmp_path / "Public"))
     monkeypatch.setenv("ProgramData", str(tmp_path / "PD"))
@@ -59,6 +65,7 @@ def test_shortcut_folders_are_the_all_users_desktop_and_start_menu(monkeypatch, 
     assert menu == tmp_path / "PD" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
 
+@windows_only
 def test_context_menu_entries_cover_folder_background_and_drive():
     exe = Path(r"C:\Program Files\sindex\sindex.exe")
 
@@ -71,6 +78,7 @@ def test_context_menu_entries_cover_folder_background_and_drive():
     }
 
 
+@windows_only
 def test_register_and_remove_context_menu_round_trip():
     # a private sandbox under HKEY_CURRENT_USER: writing the real Directory/Drive classes here would
     # actually change the developer's own Explorer right-click menu
@@ -93,6 +101,7 @@ def test_register_and_remove_context_menu_round_trip():
     cli.remove_context_menu(root=winreg.HKEY_CURRENT_USER, base=base)  # already gone: not an error
 
 
+@windows_only
 def test_register_and_remove_app_path_round_trip():
     key = f"Software\\sindex-test-{uuid.uuid4().hex}\\App Paths\\sindex.exe"
     exe = Path(r"C:\Program Files\sindex\sindex.exe")
@@ -108,6 +117,7 @@ def test_register_and_remove_app_path_round_trip():
     cli.remove_app_path(root=winreg.HKEY_CURRENT_USER, key=key)  # already gone: not an error
 
 
+@windows_only
 def test_cli_exe_path_is_the_program_files_copy_when_frozen(monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
@@ -115,6 +125,7 @@ def test_cli_exe_path_is_the_program_files_copy_when_frozen(monkeypatch):
     assert cli._cli_exe_path() == Path(r"C:\Program Files\sindex\sindex.exe")
 
 
+@windows_only
 def test_cli_exe_path_is_the_venv_console_script_otherwise(monkeypatch):
     monkeypatch.setattr(sys, "frozen", False, raising=False)
 

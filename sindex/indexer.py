@@ -1,4 +1,4 @@
-"""The indexer process: scans, follows the USN journal, extracts and stores text.
+"""The indexer process: scans, follows the record of changes, extracts and stores text.
 
 Runs as a child of the service and exits with EXIT_RECYCLE after a number of files
 (or when its memory grows) so the supervisor can start a fresh process; all work
@@ -23,23 +23,29 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import config, control, db, scanner
+from .changes import REASON_DELETE, REASON_RENAME_NEW, REASON_RENAME_OLD, Change, JournalError, JournalStarting
 from .extract import file_ext, kind_of, lists_name_only, max_bytes
 from .extract.job import Chunk, Result, Task
 from .extract.pool import make_runner
 from .filters import SKIP_FILE_ATTRS, PathFilter
-from .throttle import Stopped, Throttle, apply_process_limits, rss_bytes, stdin_closed
-from .usn import (
-    REASON_DELETE,
-    REASON_RENAME_NEW,
-    REASON_RENAME_OLD,
-    Change,
-    Journal,
-    JournalError,
-    fixed_drives,
-    fs_type,
+from .paths import fold
+from .platform import (
+    default_roots,
+    file_access,
+    file_attributes,
+    keep_private,
+    mount_of,
+    open_journal,
+    volume_key,
 )
+from .throttle import Stopped, Throttle, apply_process_limits, rss_bytes, stdin_closed
+
+if TYPE_CHECKING:
+    from .platform.spool import SpoolReader
+    from .usn import Journal
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +66,9 @@ class Volume:
     letter: str
     roots: list[str]
     fs: str = ""
-    journal: Journal | None = None
+    journal: Journal | SpoolReader | None = None  # what tells about changes; without it: periodic rescans
+    starting: bool = False  # it exists but does not answer yet
+    problem: str = ""  # why there is none
     journal_id: int | None = None
     next_usn: int | None = None
     last_full_scan: float | None = None
@@ -81,6 +89,10 @@ class _Job:
     text_bytes: int = 0  # their size; a file is read by one stage (scanner.queue_target), so this is all its text
 
 
+class _DiskMissing(Exception):
+    """The disk of a queued file is not mounted; its queue row must stay."""
+
+
 class Indexer:
     def __init__(self, cfg: config.Config, roots: list[str] | None = None,
                  stop: threading.Event | None = None, *, until_idle: bool = False,
@@ -89,7 +101,7 @@ class Indexer:
         self.stop = stop or threading.Event()
         self.until_idle = until_idle
         self.limits = limits
-        self.filter = PathFilter(cfg, roots or cfg.roots or fixed_drives())
+        self.filter = PathFilter(cfg, roots or cfg.roots or default_roots())
         self.throttle = Throttle(cfg, self.stop, extra_pause=self._user_pause, on_pause=self._on_pause)
         self.paused_flag = cfg.data_dir / "paused"
         self.requests_dir = cfg.data_dir / "requests"
@@ -110,6 +122,7 @@ class Indexer:
         self.batch_max_chars = max(1_000_000, cfg.sqlite_cache_mb * 1_000_000 // 2)
         self._status_state = ""
         self._status_at = 0.0
+        self._missing: set[str] = set()  # roots whose disk is not mounted (see _check_disks)
         self._measured_up_to = 0  # file ids below this have their text measured (see _measure_text)
         self.conn: sqlite3.Connection
 
@@ -178,7 +191,8 @@ class Indexer:
             "rss_mb": round(rss_bytes() / 1048576, 1), "files_done": self.files_done,
             "paused_reason": self.throttle.paused_reason, "roots": self.filter.roots,
             "usn": {v.letter: v.journal is not None for v in self.volumes},
-            "updated": time.time(),
+            "usn_problem": {v.letter: v.problem for v in self.volumes if v.problem},
+            "file_access": file_access(), "updated": time.time(),
         }
         tmp = self.status_path.with_suffix(".tmp")
         try:
@@ -207,10 +221,7 @@ class Indexer:
         if "status" in req:
             self._retry_status(req["status"])
         elif req.get("rebuild"):
-            self._begin()
-            for root in self.filter.roots:
-                db.enqueue(self.conn, root, db.STAGE_DIR, reason="force", priority=db.PRIORITY_FORCED)
-            log.info("rebuild requested: every file under %s is read again", ", ".join(self.filter.roots))
+            self._rebuild()
         elif "maintenance" in req:
             action = req["maintenance"]
             if action not in control.MAINTENANCE_ACTIONS:
@@ -227,6 +238,36 @@ class Indexer:
                 stage, prio = scanner.queue_target(os.path.basename(path), self.cfg, force=True)
             db.enqueue(self.conn, path, stage, reason="force", priority=prio)
             log.info("reindex requested: %s", path)
+
+    def _rebuild(self) -> None:
+        """Start again with an empty index. Only when a disk is missing are the files replaced one by one instead:
+        those on that disk could not be read again, so they must stay."""
+        self._settle()  # files in flight belong to the old index
+        missing = [root for root in self.filter.roots if self._not_mounted(root)]
+        self._begin()
+        if missing:
+            log.info("rebuild requested, but %s is not mounted: the index is kept and its files are read again",
+                     ", ".join(missing))
+        else:
+            log.info("rebuild requested: the index is emptied and every file is read again")
+            self._status("rebuilding", force=True)
+            db.clear(self.conn)
+            self._measured_up_to = 0  # file ids start again
+        for root in self.filter.roots:
+            db.enqueue(self.conn, root, db.STAGE_DIR, reason="force" if missing else "rebuild",
+                       priority=db.PRIORITY_FORCED)
+        self._commit()
+        if not missing:
+            self._shrink_empty()
+
+    def _shrink_empty(self) -> None:
+        """Give the disk space of the emptied index back. Next to nothing is left to copy, so it is quick."""
+        try:
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError as e:
+            # a long search holds the database: the free space is used again by the files that follow
+            log.warning("the emptied index keeps its size for now: %s", e)
 
     def _retry_status(self, status: str) -> None:
         """Queue every file that ended with `status` for another attempt (a limit or a rule may have changed)."""
@@ -303,6 +344,7 @@ class Indexer:
             return EXIT_CONFIG
         self.conn = db.connect(self.cfg.db_path, wal_pages=self.cfg.wal_autocheckpoint_pages,
                                cache_mb=self.cfg.sqlite_cache_mb)
+        keep_private(self.cfg.db_path)  # SQLite gives its -wal and -shm files the same mode
         db.init(self.conn)
         log.info("indexer started; roots: %s", ", ".join(self.filter.roots))
         clean = True
@@ -338,6 +380,7 @@ class Indexer:
         while True:
             self.throttle.wait_while_paused()
             self._take_requests()
+            self._check_disks()
             did = self._full_scans()
             did |= self._poll_journals()
             did |= self._process_queue()
@@ -349,7 +392,7 @@ class Indexer:
                 self._commit()
                 if self._run_maintenance() or self._measure_text():
                     continue
-                if self.until_idle:
+                if self.until_idle and not any(v.starting for v in self.volumes):
                     return EXIT_OK
                 self._idle()
 
@@ -363,9 +406,13 @@ class Indexer:
             self.dirty = False
             # a small incremental merge keeps the FTS index compact without a big optimize
             self.conn.execute("INSERT INTO chunks(chunks, rank) VALUES ('merge', 64)")
-        self._status("idle")
+        starting = any(v.starting for v in self.volumes)
+        detail = "preparing to notice changes" if starting else ""
+        if self._missing:
+            detail = f"waiting for the disk of {', '.join(sorted(self._missing))}"
+        self._status("idle", detail)
         now = time.monotonic()
-        wake = [v.next_poll for v in self.volumes if v.journal and not v.needs_scan]
+        wake = [now if v.starting else v.next_poll for v in self.volumes if v.journal]
         delay = min([30.0] + [max(1.0, w - now) for w in wake])
         self.throttle.sleep(delay)
 
@@ -373,7 +420,7 @@ class Indexer:
 
     def _prune_removed_roots(self) -> None:
         """Forget files under roots that were removed from the configuration."""
-        roots = sorted(r.lower() for r in self.filter.roots)
+        roots = sorted(fold(r) for r in self.filter.roots)
         if db.get_meta(self.conn, "roots") == roots:
             return
         removed = 0
@@ -419,7 +466,7 @@ class Indexer:
         """What decides which files are in the index, apart from the roots (those are compared on their own)."""
         c = self.cfg
         return {
-            "exclude_paths": sorted(p.lower() for p in c.builtin_exclude_paths() + c.exclude_paths),
+            "exclude_paths": sorted(fold(p) for p in c.builtin_exclude_paths() + c.exclude_paths),
             "exclude_extensions": sorted(c.excluded_exts),
             "exclude_globs": sorted(g.lower() for g in c.exclude_globs),
             "index_hidden": c.index_hidden,
@@ -431,30 +478,20 @@ class Indexer:
     def _load_volumes(self) -> None:
         groups: dict[str, list[str]] = {}
         for root in self.filter.roots:
-            groups.setdefault(root[:2].upper(), []).append(root)
+            groups.setdefault(volume_key(root), []).append(root)
         now = time.time()
         for letter, roots in groups.items():
-            v = Volume(letter, roots, fs=fs_type(letter))
+            v = Volume(letter, roots)
             row = self.conn.execute(
                 "SELECT roots, journal_id, next_usn, last_full_scan FROM volumes WHERE letter = ?",
                 (letter,)).fetchone()
             if row:
                 v.scanned_roots = json.loads(row[0] or "[]")
                 v.journal_id, v.next_usn, v.last_full_scan = row[1], row[2], row[3]
-            if v.fs == "NTFS":
-                try:
-                    v.journal = Journal(letter)
-                    jid, lowest, _ = v.journal.query()
-                    v.needs_scan = v.journal_id != jid or v.next_usn is None or v.next_usn < lowest
-                except JournalError as e:
-                    log.warning("%s USN journal unavailable (%s); rescanning every %d h",
-                                letter, e, self.cfg.rescan_hours)
-                    if v.journal:
-                        v.journal.close()
-                    v.journal = None
+            self._open_volume(v)
             if v.journal is None:
                 v.needs_scan = v.last_full_scan is None or now - v.last_full_scan > self.cfg.rescan_hours * 3600
-            if sorted(r.lower() for r in roots) != sorted(r.lower() for r in v.scanned_roots):
+            if sorted(fold(r) for r in roots) != sorted(fold(r) for r in v.scanned_roots):
                 v.needs_scan = True
             self.volumes.append(v)
         rules = self._rules()
@@ -465,10 +502,66 @@ class Indexer:
             for v in self.volumes:
                 v.needs_scan = True
 
+    def _open_volume(self, v: Volume) -> None:
+        """Connect to what tells about changes on `v`, and find out whether anything was missed since last time."""
+        v.starting = False
+        v.next_poll = time.monotonic() + self.cfg.usn_poll_seconds
+        try:
+            if v.journal is None:
+                v.fs, v.journal = open_journal(v.letter, self.cfg.data_dir)
+            if v.journal:
+                jid, lowest, _ = v.journal.query()
+                if v.journal_id != jid or v.next_usn is None or v.next_usn < lowest:
+                    v.needs_scan = True
+                v.problem = ""
+        except JournalStarting:
+            v.starting = v.needs_scan = True  # it only knows what happens from then on
+            v.problem = ""
+        except JournalError as e:
+            self._drop_journal(v, e)
+
+    def _drop_journal(self, v: Volume, error: JournalError) -> None:
+        if str(error) != v.problem:  # it is tried again every time changes are looked for
+            log.warning("%s: changes are not reported (%s); rescanning every %d h", v.letter, error,
+                        self.cfg.rescan_hours)
+            v.problem = str(error)
+        if v.journal:
+            v.journal.close()
+        v.journal, v.starting = None, False
+
     def _save_volume(self, v: Volume) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO volumes VALUES (?, ?, ?, ?, ?, ?)",
             (v.letter, json.dumps(v.roots), v.fs, v.journal_id, v.next_usn, v.last_full_scan))
+
+    def _not_mounted(self, root: str) -> bool:
+        """Whether the disk that held `root` is not mounted now. Its empty folder must not be scanned: every
+        file below it would leave the index."""
+        mounts = db.get_meta(self.conn, "root_mounts", {})
+        mount = mount_of(root)
+        known = mounts.get(root)
+        # a mount point further down than before is a disk that was added, not one that is missing
+        if known and len(mount) < len(known):
+            return True
+        if mount != (known or ""):
+            db.set_meta(self.conn, "root_mounts", {**mounts, root: mount})
+        return False
+
+    def _check_disks(self) -> None:
+        """Find out which roots are on a disk that is not mounted, as after a login that starts sindex before the
+        disks. A scan of such a root is queued: like everything queued below it, it waits until the disk is there."""
+        missing = {root for root in self.filter.roots if self._not_mounted(root)}
+        for root in sorted(missing - self._missing):
+            log.warning("%s not scanned: %s is not mounted; waiting for it", root,
+                        db.get_meta(self.conn, "root_mounts", {}).get(root))
+            db.enqueue(self.conn, root, db.STAGE_DIR, reason="mounted")
+        for root in sorted(self._missing - missing):
+            log.info("%s: its disk is mounted, looking for changes", root)
+        self._missing = missing
+
+    def _on_missing_disk(self, path: str) -> bool:
+        root = self.filter.root_of(path)
+        return root is not None and self._not_mounted(root)
 
     def _full_scans(self) -> bool:
         did = False
@@ -476,18 +569,23 @@ class Indexer:
         for v in self.volumes:
             if v.journal is None and v.last_full_scan and now - v.last_full_scan > self.cfg.rescan_hours * 3600:
                 v.needs_scan = True
-            if not v.needs_scan:
-                continue
+            if v.starting:
+                self._open_volume(v)
+            if v.starting or not v.needs_scan:
+                continue  # a scan before the changes are recorded would have to be repeated
             start = None
             if v.journal:
                 try:
                     start = v.journal.query()  # position recorded before scanning: nothing is missed
+                except JournalStarting:
+                    v.starting = True
+                    continue
                 except JournalError as e:
-                    log.warning("%s USN journal unavailable (%s)", v.letter, e)
-                    v.journal.close()
-                    v.journal = None
+                    self._drop_journal(v, e)
             self._settle()  # the scanner runs its own transactions
             for root in v.roots:
+                if self._not_mounted(root):
+                    continue
                 self._status("scanning", root, force=True)
                 scanner.scan(self.conn, root, self.filter, self.throttle,
                              progress=lambda d, n: self._status("scanning", d))
@@ -510,7 +608,8 @@ class Indexer:
         return kind_of(ext, self.cfg) is not None or lists_name_only(ext, self.cfg)
 
     def _on_change(self, ch: Change) -> None:
-        if ch.parent_path is None or self.filter.dir_excluded(ch.parent_path):
+        is_root = ch.is_dir and ch.path in self.filter.roots  # its parent is outside the index
+        if ch.parent_path is None or (not is_root and self.filter.dir_excluded(ch.parent_path)):
             return  # parent gone (its own record covers it) or outside the index
         if ch.is_dir:
             db.enqueue(self.conn, ch.path, db.STAGE_DIR, reason="usn")
@@ -525,13 +624,16 @@ class Indexer:
         did = False
         now = time.monotonic()
         for v in self.volumes:
-            if v.journal is None or v.needs_scan or now < v.next_poll:
+            if v.needs_scan or now < v.next_poll:
+                continue
+            if v.journal is None:
+                self._open_volume(v)  # it may be back
                 continue
             v.next_poll = now + self.cfg.usn_poll_seconds
             try:
                 jid, lowest, nxt = v.journal.query()
                 if jid != v.journal_id or v.next_usn < lowest:
-                    log.warning("%s USN journal was reset or wrapped; full rescan", v.letter)
+                    log.warning("%s: the record of changes was started again; full rescan", v.letter)
                     v.needs_scan = True
                     continue
                 if nxt == v.next_usn:
@@ -552,24 +654,30 @@ class Indexer:
                     self.conn.execute("ROLLBACK")
                     raise
                 if count:
-                    log.info("%s: %d changes from the USN journal", v.letter, count)
+                    log.info("%s: %d changes reported", v.letter, count)
                     did = True
+            except JournalStarting:
+                v.starting = v.needs_scan = True
             except JournalError as e:
                 if e.rescan:
                     log.warning("%s: %s; full rescan", v.letter, e)
                     v.needs_scan = True
                 else:
-                    log.warning("%s: %s; falling back to periodic rescans", v.letter, e)
-                    v.journal.close()
-                    v.journal = None
+                    self._drop_journal(v, e)
         return did
 
     # ---- the queue -------------------------------------------------------
 
     def _process_queue(self) -> bool:
         # the files already in flight are still queued: ask for that many more rows and skip them
-        rows = self.conn.execute("SELECT path, stage, reason FROM queue ORDER BY priority, enqueued_at LIMIT ?",
-                                 (QUEUE_BATCH + len(self.jobs),)).fetchall()
+        waiting, params = "", []  # what is on a missing disk stays queued
+        for root in self._missing:
+            condition, values = db.under("path", root)
+            waiting += f" AND NOT {condition}"
+            params += values
+        rows = self.conn.execute(
+            f"SELECT path, stage, reason FROM queue WHERE 1{waiting} ORDER BY priority, enqueued_at LIMIT ?",
+            (*params, QUEUE_BATCH + len(self.jobs))).fetchall()
         in_flight = {job.path for job in self.jobs.values()}
         did = False
         for path, stage, reason in rows:
@@ -584,10 +692,15 @@ class Indexer:
             if stage == db.STAGE_DIR:
                 self._settle()
                 self._status("scanning", path, force=True)
+                if self._on_missing_disk(path):
+                    break  # unmounted a moment ago: _check_disks() takes note of it
                 scanner.scan(self.conn, path, self.filter, self.throttle, force=reason == "force")
                 self._dequeue(path, stage)
             elif stage in (db.STAGE_TEXT, db.STAGE_META):
-                self._start_file(path, stage, force=reason == "force")
+                try:
+                    self._start_file(path, stage, force=reason == "force")
+                except _DiskMissing:
+                    break
                 if self._should_recycle():
                     break
             else:
@@ -696,7 +809,9 @@ class Indexer:
         except OSError as e:
             log.debug("cannot stat %s: %s", path, e)
             return False, None  # transient (locked, access denied): keep what we have
-        gone = st is None or not os.path.isfile(path) or st.st_file_attributes & SKIP_FILE_ATTRS
+        if st is None and (kind or name_only) and self._on_missing_disk(path):
+            raise _DiskMissing(path)  # keep what we have, and the queue row
+        gone = st is None or not os.path.isfile(path) or file_attributes(st, name) & SKIP_FILE_ATTRS
         if gone or name_only:
             if row:
                 db.delete_file(conn, row[0])  # deleted, excluded, or its content is not read any more

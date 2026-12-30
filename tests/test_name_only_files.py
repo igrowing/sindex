@@ -2,13 +2,14 @@
 size, date or a queue row."""
 
 import os
+import re
 
 import pytest
 
 from sindex import db
+from sindex.changes import REASON_CREATE, REASON_DELETE, Change
 from sindex.indexer import Indexer
 from sindex.search import search
-from sindex.usn import REASON_CREATE, REASON_DELETE, Change
 
 from .test_index_search import names, rescan, run_index
 
@@ -102,7 +103,7 @@ def test_a_listed_file_is_found_with_regex_case_and_wildcards(mixed):
     cfg, root = mixed
     run_index(cfg, root)
 
-    assert names(cfg, r"sub\\old\.xls$", names_only=True, regex=True) == {"old.xls"}
+    assert names(cfg, "sub" + re.escape(os.sep) + r"old\.xls$", names_only=True, regex=True) == {"old.xls"}
     assert names(cfg, "LETTER", names_only=True, case_sensitive=True) == set()
     assert names(cfg, "letter", names_only=True, case_sensitive=True) == {"letter.doc"}
     assert names(cfg, "*etter", names_only=True) == {"letter.doc"}

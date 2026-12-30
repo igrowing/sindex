@@ -1,6 +1,7 @@
 """Indexing health (files that ended badly, and retrying them) and the maintenance requests."""
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,10 @@ from sindex import control, db
 from sindex.indexer import Indexer
 from sindex.search import search
 
-from .conftest import call
+from .conftest import call, windows_only
+
+if sys.platform == "win32":
+    from sindex.platform import windows
 
 
 @pytest.fixture
@@ -96,6 +100,64 @@ def test_rebuild_reads_every_file_again(cfg, root):
     assert found(cfg, "elephant") == {"big.txt"}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a drive with a change journal is not rescanned")
+def test_changes_are_found_by_the_periodic_rescan_and_not_before(cfg, root):
+    run(cfg, root)
+    (root / "new.txt").write_text("penguin", encoding="utf-8")
+    (root / "small.txt").unlink()
+
+    run(cfg, root)
+    assert found(cfg, "penguin") == set(), "the last scan is not old enough"
+
+    conn = db.connect(cfg.db_path)
+    conn.execute("UPDATE volumes SET last_full_scan = last_full_scan - ?", (cfg.rescan_hours * 3600 + 1,))
+    conn.close()
+    run(cfg, root)
+    assert found(cfg, "penguin") == {"new.txt"} and found(cfg, "mouse") == set()
+
+
+def test_rebuild_starts_with_an_empty_index(cfg, root):
+    (root / "long.txt").write_text(" ".join(f"word{n}" for n in range(200_000)), encoding="utf-8")
+    run(cfg, root)
+    assert control.db_size_bytes(cfg) > 2_000_000
+    control.request_rebuild(cfg)
+    ix = Indexer(cfg, [str(root)], until_idle=True, limits=False)
+    ix.conn = db.connect(cfg.db_path)
+    db.init(ix.conn)
+
+    ix._take_requests()
+
+    for table in ("files", "dirs", "names", "media", "chunks"):
+        assert ix.conn.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), table
+    assert ix.conn.execute("SELECT path, stage FROM queue").fetchall() == [(str(root), db.STAGE_DIR)]
+    assert control.db_size_bytes(cfg) < 300_000, "the disk space is given back at once"
+    ix.conn.close()
+    ix.runner.close()
+
+
+def test_rebuilding_does_not_make_the_index_grow(cfg, root):
+    def sizes() -> tuple[int, int]:
+        conn = db.connect(cfg.db_path)
+        words, pages = (conn.execute(sql).fetchone()[0] for sql in (
+            "SELECT sum(length(block)) FROM chunks_data", "PRAGMA page_count"))
+        conn.close()
+        return words, pages
+
+    for i in range(40):
+        text = " ".join(f"word{i}x{n}" for n in range(2000))
+        (root / f"many{i}.txt").write_text(text, encoding="utf-8")
+    run(cfg, root)
+    words, pages = sizes()
+
+    for _ in range(3):
+        control.request_rebuild(cfg)
+        run(cfg, root)
+
+    words_after, pages_after = sizes()
+    assert words_after < words * 1.1 and pages_after < pages * 1.1
+    assert found(cfg, "word39x1999") == {"many39.txt"}
+
+
 def test_maintenance_runs_when_the_queue_is_empty_and_is_reported(cfg, root):
     run(cfg, root)
     control.request_maintenance(cfg, "optimize")
@@ -154,18 +216,20 @@ def test_health_api_counts_lists_and_pages(web, root):
     assert call(web, "/api/health?status=error&offset=x")[0] == 400
 
 
+@windows_only
 def test_open_file_launches_the_associated_viewer(monkeypatch):
     seen = []
-    monkeypatch.setattr(control.os, "startfile", lambda path: seen.append(path))
+    monkeypatch.setattr(windows.os, "startfile", lambda path: seen.append(path))
     control.open_file(r"D:\Docs\report.pdf")
     assert seen == [r"D:\Docs\report.pdf"]
 
 
+@windows_only
 def test_open_file_propagates_the_error(monkeypatch):
     def boom(path):
         raise OSError("no application is associated with this file type")
 
-    monkeypatch.setattr(control.os, "startfile", boom)
+    monkeypatch.setattr(windows.os, "startfile", boom)
     with pytest.raises(OSError, match="associated"):
         control.open_file(r"D:\Docs\mystery.xyz")
 
@@ -208,12 +272,13 @@ def test_bad_actions_are_refused(web, path, body):
     assert not (web.data_dir / "requests").exists()
 
 
+@windows_only
 def test_open_folder_shows_the_file_selected_in_explorer(tmp_path, monkeypatch):
     f = tmp_path / "My Docs" / "report.pdf"
     f.parent.mkdir()
     f.write_bytes(b"x")
     seen = []
-    monkeypatch.setattr(control.subprocess, "run", lambda args, **kw: seen.append((args, kw)))
+    monkeypatch.setattr(windows.subprocess, "run", lambda args, **kw: seen.append((args, kw)))
 
     control.open_folder(str(f))
 
@@ -224,10 +289,11 @@ def test_open_folder_shows_the_file_selected_in_explorer(tmp_path, monkeypatch):
     assert seen[0][1]["check"] is False  # Explorer reports 1 even when it worked
 
 
+@windows_only
 def test_open_folder_of_a_file_that_is_gone_opens_the_folder_it_was_in(tmp_path, monkeypatch):
     opened = []
-    monkeypatch.setattr(control.os, "startfile", lambda path: opened.append(path))
-    monkeypatch.setattr(control.subprocess, "run", lambda *a, **kw: pytest.fail("nothing to select"))
+    monkeypatch.setattr(windows.os, "startfile", lambda path: opened.append(path))
+    monkeypatch.setattr(windows.subprocess, "run", lambda *a, **kw: pytest.fail("nothing to select"))
 
     control.open_folder(str(tmp_path / "deleted.pdf"))
 
@@ -248,13 +314,14 @@ def test_open_folder_refuses_a_relative_path():
 def service_session(monkeypatch):
     """The installed service: Session 0, where startfile and Explorer have no desktop; records what is launched."""
     launched = []
-    monkeypatch.setattr(control.usersession, "in_service_session", lambda: True)
-    monkeypatch.setattr(control.usersession, "launch", launched.append)
-    monkeypatch.setattr(control.os, "startfile", lambda path: pytest.fail("no desktop in Session 0"))
-    monkeypatch.setattr(control.subprocess, "run", lambda *a, **kw: pytest.fail("no desktop in Session 0"))
+    monkeypatch.setattr(windows.usersession, "in_service_session", lambda: True)
+    monkeypatch.setattr(windows.usersession, "launch", launched.append)
+    monkeypatch.setattr(windows.os, "startfile", lambda path: pytest.fail("no desktop in Session 0"))
+    monkeypatch.setattr(windows.subprocess, "run", lambda *a, **kw: pytest.fail("no desktop in Session 0"))
     return launched
 
 
+@windows_only
 def test_open_file_from_the_service_starts_the_helper_that_brings_the_viewer_to_the_front(service_session):
     # a viewer started from Session 0 may not take the foreground and would stay behind the browser; the helper
     # runs on the user's desktop, opens the file there and focuses its window
@@ -264,6 +331,7 @@ def test_open_file_from_the_service_starts_the_helper_that_brings_the_viewer_to_
     assert "explorer.exe" not in service_session[0]
 
 
+@windows_only
 def test_open_folder_from_the_service_selects_the_file_in_the_user_session(tmp_path, service_session):
     f = tmp_path / "My Docs" / "report.pdf"
     f.parent.mkdir()
@@ -272,6 +340,7 @@ def test_open_folder_from_the_service_selects_the_file_in_the_user_session(tmp_p
     assert service_session == [f'explorer.exe /select,"{f}"']
 
 
+@windows_only
 def test_open_folder_of_a_deleted_file_from_the_service_opens_its_folder(tmp_path, service_session):
     control.open_folder(str(tmp_path / "deleted.pdf"))
     assert service_session == [f'explorer.exe "{tmp_path}"']

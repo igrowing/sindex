@@ -1,12 +1,13 @@
 """Where index.db lives (db_dir) and the refusal to put it somewhere SQLite cannot work."""
 
 import json
+import sys
 
 import pytest
 
 from sindex import config, control, db
 from sindex.indexer import EXIT_CONFIG, EXIT_OK, Indexer
-from sindex.usn import is_local_folder
+from sindex.platform import is_local_folder
 
 
 def test_a_folder_on_a_local_drive_is_accepted(tmp_path):
@@ -28,7 +29,8 @@ def test_a_folder_that_is_not_on_a_local_drive_is_refused(tmp_path, monkeypatch)
 
 def test_local_and_network_paths_are_told_apart(tmp_path):
     assert is_local_folder(str(tmp_path))
-    assert not is_local_folder(r"\\no-such-server\share\folder")
+    if sys.platform == "win32":
+        assert not is_local_folder(r"\\no-such-server\share\folder")
 
 
 def test_the_index_is_created_in_db_dir_and_measured_there(cfg, tmp_path):

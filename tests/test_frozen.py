@@ -8,6 +8,8 @@ import regex
 
 from sindex import cli, service
 
+from .conftest import windows_only
+
 
 @pytest.fixture
 def frozen(monkeypatch):
@@ -107,6 +109,7 @@ def test_installing_from_the_installed_folder_leaves_it_alone(tmp_path):
     assert (folder / "sindex.exe").read_bytes() == b"exe"
 
 
+@windows_only
 def test_stopping_a_service_that_is_not_installed_is_not_an_error(monkeypatch):
     monkeypatch.setattr(service, "SERVICE_NAME", "sindex-test-service-that-does-not-exist")
 

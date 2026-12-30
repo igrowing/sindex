@@ -14,14 +14,14 @@ permissions:
 
 jobs:
   test:
-    # sindex targets Windows 11 only (ctypes/pywin32, NTFS change journal, registry), so no other OS makes sense
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # 3.12 is the lowest version pyproject.toml allows; 3.14 is what development runs on
         python-version: ["3.12", "3.14"]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     env:
       PYTHONIOENCODING: utf-8  # console output of non-ASCII text, as AGENTS.md asks for scripts
     steps:

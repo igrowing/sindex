@@ -8,22 +8,25 @@ import html
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import urlencode
 
 import regex
 
-from . import config, control, db
+from . import config, control, db, platform
 from .search import search
 
 SERVICE_DIR_NAME = "sindex-service"
 SHORTCUT_NAME = "sindex search.url"
 SEARCH_CONNECTOR_NAME = "sindex search.searchConnector-ms"
 ERROR_FAILED_SERVICE_CONTROLLER_CONNECT = 1063
+BROWSER_WAIT_S = 30  # a browser that has to start first is slow
 
 # Explorer's folder/drive right-click verb (see register_context_menu). %1 is the clicked item's own path
 # (a folder or a drive); %V is the folder currently open, used for the background of a folder window.
@@ -44,6 +47,8 @@ def cmd_run(args) -> int:
     """Service core in the foreground: supervisor + web UI, logs to the console."""
     from .service import run_core
 
+    if platform.PRIVATE_WEB:
+        os.umask(0o077)  # logs and status files name files: for this user only, like the index
     cfg = _cfg(args)
     config.setup_logging(cfg.data_dir, "service", console=True)
     extra = [a for r in args.root or [] for a in ("--root", r)]
@@ -51,6 +56,8 @@ def cmd_run(args) -> int:
     print(f"web UI: http://{cfg.web_host}:{cfg.web_port}/  (Ctrl+C to stop)")
     worker = threading.Thread(target=run_core, args=(cfg, stop, extra), daemon=True)
     worker.start()
+    # systemd and launchd stop a service with SIGTERM: end as cleanly as after Ctrl+C
+    signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
     try:
         while worker.is_alive():
             worker.join(0.5)
@@ -171,11 +178,42 @@ def cmd_ui(args) -> int:
         params["path"] = os.path.abspath(args.path)
     if args.query:
         params["query"] = args.query
-    url = f"http://{cfg.web_host}:{cfg.web_port}/"
-    if params:
-        url += "?" + urlencode(params)
-    webbrowser.open(url)
+    target = "/" + ("?" + urlencode(params) if params else "")
+    if platform.PRIVATE_WEB:
+        _open_logged_in(cfg, target)
+    else:
+        webbrowser.open(f"http://{cfg.web_host}:{cfg.web_port}{target}")
     return 0
+
+
+def login_page_path() -> Path:
+    # not a hidden name: a sandboxed browser, such as the Firefox of Ubuntu, cannot read those
+    return Path.home() / "sindex-open.html"
+
+
+def _open_logged_in(cfg: config.Config, target: str) -> None:
+    """Open the web UI with the cookie that lets this browser in. The token travels in a file that only this user
+    can read: never on a command line, which every user of the computer can read."""
+    import webbrowser
+
+    base = f"http://{cfg.web_host}:{cfg.web_port}"
+    page = login_page_path()
+    page.unlink(missing_ok=True)
+    with os.fdopen(os.open(page, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(f'<!DOCTYPE html>\n<meta charset="utf-8"><title>sindex</title>\n'
+                f'<form method="post" action="{base}/login">\n'
+                f'<input type="hidden" name="token" value="{html.escape(cfg.token)}">\n'
+                f'<input type="hidden" name="next" value="{html.escape(target)}">\n'
+                f'<button>Open sindex</button></form>\n<script>document.forms[0].submit()</script>\n')
+    try:
+        if webbrowser.open(page.as_uri()):
+            print(f"opening {base}{target} in the browser")
+            time.sleep(BROWSER_WAIT_S)  # the browser has to read the file before it is removed
+        else:
+            print(f"no browser could be opened. Open {base}{target} and paste the token from "
+                  f"{cfg.data_dir / 'config.toml'}")
+    finally:
+        page.unlink(missing_ok=True)
 
 
 # ---- service management ---------------------------------------------------
@@ -395,7 +433,32 @@ def _install_service(*, start: bool) -> int:
     return 0
 
 
+def _install_user_service(*, start: bool) -> int:
+    """Linux and macOS: a service of the current user, without administrator rights."""
+    cfg = config.load()  # creates config.toml with a fresh token
+    try:
+        messages = platform.service_manager.install(start=start)
+    except OSError as e:
+        print(f"could not install the service: {e}", file=sys.stderr)
+        return 1
+    for line in messages:
+        print(line)
+    print(f"open the web UI with `sindex ui`; its address is http://{cfg.web_host}:{cfg.web_port}/")
+    return 0
+
+
+def _manage_user_service(action: str) -> int:
+    try:
+        getattr(platform.service_manager, action)()
+    except OSError as e:
+        print(f"could not {action} the service: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_install(args) -> int:
+    if platform.service_manager is not None:
+        return _install_user_service(start=args.start)
     from .service import frozen
 
     if not _is_admin():
@@ -440,6 +503,8 @@ def cmd_indexer(args) -> int:
 
 
 def cmd_remove(args) -> int:
+    if platform.service_manager is not None:
+        return _manage_user_service("remove")
     import pywintypes
     import win32serviceutil
 
@@ -459,6 +524,8 @@ def cmd_remove(args) -> int:
 
 
 def cmd_start(args) -> int:
+    if platform.service_manager is not None:
+        return _manage_user_service("start")
     import win32serviceutil
 
     from .service import SERVICE_NAME
@@ -467,6 +534,8 @@ def cmd_start(args) -> int:
 
 
 def cmd_stop(args) -> int:
+    if platform.service_manager is not None:
+        return _manage_user_service("stop")
     import win32serviceutil
 
     from .service import SERVICE_NAME
@@ -487,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="sindex", description=__doc__)
-    ap.add_argument("--data-dir", type=Path, help=r"default: %%ProgramData%%\sindex (or SINDEX_HOME)")
+    ap.add_argument("--data-dir", type=Path, help="default: the system's place for it (or SINDEX_HOME)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("run", help="run service core in the console (indexer + web UI)")
@@ -523,12 +592,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("path", nargs="?", help="folder to scope the search to")
     p.add_argument("--query", help="search words to run at once")
     p.set_defaults(func=cmd_ui)
-    p = sub.add_parser("install", help="install the Windows service (admin)")
+    p = sub.add_parser("install", help="install the service (on Windows: as administrator)")
     p.add_argument("--start", action="store_true",
                    help="start the service after installing it (one that ran before is restarted anyway)")
     p.add_argument("--wait", action="store_true", help="wait for Enter at the end (for a window that closes)")
     p.set_defaults(func=cmd_install)
-    for name, func, help_ in (("remove", cmd_remove, "remove the Windows service (admin)"),
+    for name, func, help_ in (("remove", cmd_remove, "remove the service"),
                               ("start", cmd_start, "start the service"),
                               ("stop", cmd_stop, "stop the service")):
         sub.add_parser(name, help=help_).set_defaults(func=func)

@@ -35,7 +35,7 @@ def test_search_rss_lists_matching_files_as_file_links(web, tmp_path):
     assert status == 200
     text = body.decode("utf-8")
     assert "<title>invoice.txt</title>" in text
-    expected_link = "file:///" + quote(str(root / "invoice.txt").replace("\\", "/"), safe="/:")
+    expected_link = "file:///" + quote(str(root / "invoice.txt").replace("\\", "/"), safe="/:").lstrip("/")
     assert f"<link>{expected_link}</link>" in text
     assert "other.txt" not in text
     assert "<opensearch:totalResults>1</opensearch:totalResults>" in text

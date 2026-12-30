@@ -2,7 +2,7 @@
 
 **Last updated: December 30, 2026**
 
-sindex is an open-source Windows service that indexes the text content of
+sindex is an open-source service for Windows and Linux that indexes the text content of
 local files and lets you search it from a local web page. It is developed by
 [igrowing](https://github.com/igrowing). This policy explains what data the
 software accesses, why, and what it does (and does not) do with it.
@@ -31,13 +31,15 @@ software accesses, why, and what it does (and does not) do with it.
 ### Your files
 
 The indexer reads files in the folders listed as `roots` in `config.toml`.
-If `roots` is empty, it covers **all fixed drives**. Files are matched by
+If `roots` is empty, it covers **all fixed drives** on Windows and **your home
+folder** on Linux. Files are matched by
 extension (plain text and source code, HTML/XML, Office and OpenDocument
 files, RTF, and PDF). Files are read **read-only**; sindex never modifies,
 moves, or deletes them.
 
 Some locations are skipped by default: the Windows and Program Files
-folders, `ProgramData`, the recycle bin, `System Volume Information`, common
+folders, `ProgramData`, the recycle bin, `System Volume Information`, on Linux
+`/proc`, `/sys`, `/dev` and `~/snap`, common
 developer cache folders (`node_modules`, `.git`, `.venv`, ...), and sindex's
 own data folder. You can add more (folders, names,
 patterns such as `*.pem`, and file extensions) on the Settings page or with `exclude_paths`, `exclude_globs`
@@ -45,9 +47,15 @@ and `exclude_extensions` in `config.toml`.
 
 Password-protected PDFs that require a password are skipped.
 
-### The NTFS change journal
+### How changes are noticed
 
-To notice new and changed files without rescanning everything, sindex reads
+On Linux sindex asks the system to report changes in the indexed folders, and
+looks through them once at every start. The names of changed files are kept in
+the file `changes.spool` in the data folder, which only you can read, and which is
+deleted when sindex stops. sindex runs as your own user and reads only what you
+can read.
+
+On Windows, to notice new and changed files without rescanning everything, it reads
 the NTFS USN change journal, which lists the names of recently changed
 files. This needs administrator rights (the installed service runs as
 `LocalSystem`). The journal is used only to decide what to re-index.
@@ -60,22 +68,24 @@ on `127.0.0.1:8765` by default. It also rejects requests whose `Host` header
 is not a localhost name, which protects against DNS-rebinding attacks from
 web pages open in your browser.
 
-If you change `web_host` in `config.toml` to a non-local address, you are
-deliberately exposing your index to your network — see Section 5.
+`web_host` in `config.toml` can only be a loopback address: with any other
+value the service does not start, so the index cannot end up on your network.
 
 ---
 
 ## 3. What Is Stored
 
-sindex keeps its data in a single folder, `%ProgramData%\sindex` by default
+sindex keeps its data in a single folder, by default `%ProgramData%\sindex` on
+Windows and `~/.local/share/sindex` on Linux, where only you can read it
 (or the folder given by `--data-dir` / `SINDEX_HOME`):
 
 | File | Contents |
 |------|----------|
 | `index.db` | SQLite full-text index: for each indexed file its folder, name, size, modification time, status and detected encoding, plus **the extracted text of the file**, normalized for searching (case and accents folded, CJK split into bigrams). Also a queue of files waiting to be indexed. |
-| `config.toml` | Your settings, including the folders to index and a randomly generated token that protects the web UI's pause/resume/reindex actions |
+| `config.toml` | Your settings, including the folders to index and a randomly generated token that protects the web UI (on Windows its pause/resume/reindex actions, on Linux all of it) |
 | `logs\` | `service.log`, `indexer.log`, `indexer-stderr.log` — rotating logs (about 1 MB each, a few copies kept) containing file paths and error messages, for example when a file cannot be parsed |
 | `status.json`, `paused`, `requests\` | Small control files used by the web UI and command line to talk to the indexer |
+| `changes.spool` | Linux: names of changed files on their way to the indexer |
 
 **Important:** because the index contains the extracted text of your
 documents, it can contain anything those documents contain — including
@@ -83,13 +93,16 @@ personal or confidential information. Treat `index.db` with the same care as
 the original files. sindex does not encrypt it.
 
 No data is stored in the cloud. No account or registration is required.
-Nothing is stored outside the data folder.
+Nothing is stored outside the data folder, with one exception on Linux:
+`sindex ui` writes the token to `~/sindex-open.html`, readable by you only, to
+log your browser in, and deletes the file after about half a minute. The
+browser keeps the token in a cookie.
 
 ### Removing your data
 
 - To delete the index, stop the service and delete the data folder (or just
   `index.db`); sindex will rebuild it if you start it again.
-- `sindex remove` uninstalls the Windows service. It does **not** delete the
+- `sindex remove` uninstalls the service. It does **not** delete the
   data folder; delete it yourself if you want the data gone.
 - Files removed from disk are removed from the index on the next change
   detection or rescan.
@@ -101,6 +114,9 @@ Nothing is stored outside the data folder.
 The web UI and the `sindex search` command query the index and display file
 paths and short text excerpts (snippets) from matching files. The web UI
 loads no external scripts, fonts, or images.
+
+**On Linux only you can use the web UI**: every request needs the token or the cookie of your browser. The
+administrator (`root`) can still read everything. What follows about other users of the computer applies to Windows.
 
 With **File preview** (on by default) the web page can also show the whole content of an indexed file: text,
 images, audio and PDF. The files are read when you ask; nothing extra is stored. The preview needs the token, but the
@@ -126,8 +142,6 @@ leave your computer are ones you choose:
 
 - copying search results from the web page or command line and pasting them
   elsewhere;
-- changing `web_host` to an address reachable from other machines (not the
-  default, and not recommended — the search endpoint has no authentication);
 - copying or backing up the data folder yourself.
 
 ---
@@ -147,7 +161,7 @@ licenses.
 | [charset-normalizer](https://pypi.org/project/charset-normalizer/) | MIT | Detect the text encoding of files |
 | [pypdf](https://pypi.org/project/pypdf/) | BSD 3-Clause | Extract text from PDF files |
 | [pycryptodome](https://pypi.org/project/pycryptodome/) | BSD 2-Clause / Public Domain | Open AES-encrypted PDFs that need no password (installed via `pypdf[cryptodome]`) |
-| [pywin32](https://pypi.org/project/pywin32/) | PSF License | Windows service and Windows API access |
+| [pywin32](https://pypi.org/project/pywin32/) | PSF License | Windows service and Windows API access (Windows only) |
 | [PDF.js](https://mozilla.github.io/pdf.js/) | Apache 2.0 (see `THIRD_PARTY_NOTICES.md`) | Show PDF files in the file preview; runs in your browser, served by sindex itself |
 
 Development-only tools (`pytest`, `ruff`) are not part of an installed

@@ -11,7 +11,8 @@ import os
 import struct
 from collections.abc import Callable, Iterator
 from ctypes import wintypes
-from dataclasses import dataclass
+
+from .changes import REASON_MASK, Change, JournalError
 
 log = logging.getLogger(__name__)
 
@@ -29,26 +30,10 @@ FSCTL_READ_USN_JOURNAL = 0x000900BB
 ERROR_HANDLE_EOF = 38
 ERROR_JOURNAL_ENTRY_DELETED = 1181
 
-REASON_DATA = 0x1 | 0x2 | 0x4  # overwrite, extend, truncation
-REASON_CREATE = 0x100
-REASON_DELETE = 0x200
-REASON_RENAME_OLD = 0x1000
-REASON_RENAME_NEW = 0x2000
-REASON_MASK = REASON_DATA | REASON_CREATE | REASON_DELETE | REASON_RENAME_OLD | REASON_RENAME_NEW
-
 ATTR_DIRECTORY = 0x10
 
 _V2 = struct.Struct("<IHHQQqqIIIIHH")
 _V3 = struct.Struct("<IHH16s16sqqIIIIHH")
-
-
-class JournalError(Exception):
-    """Journal failure. `rescan`: the journal stays usable after a full rescan
-    (records were purged); otherwise fall back to periodic rescans."""
-
-    def __init__(self, msg: str, *, rescan: bool) -> None:
-        super().__init__(msg)
-        self.rescan = rescan
 
 
 class _JournalData(ctypes.Structure):
@@ -103,18 +88,6 @@ def fs_type(letter: str) -> str:
     fs = ctypes.create_unicode_buffer(64)
     ok = kernel32.GetVolumeInformationW(letter[0] + ":\\", None, 0, None, None, None, fs, len(fs))
     return fs.value if ok else ""
-
-
-@dataclass(slots=True)
-class Change:
-    parent_path: str | None
-    name: str
-    reason: int
-    is_dir: bool
-
-    @property
-    def path(self) -> str | None:
-        return None if self.parent_path is None else self.parent_path.rstrip("\\") + "\\" + self.name
 
 
 class Journal:

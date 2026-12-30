@@ -19,13 +19,14 @@ from __future__ import annotations
 import dataclasses
 import multiprocessing
 import time
+from collections.abc import MutableSequence
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 from ..config import Config, quiet_third_party_logs
-from ..throttle import Stopped, Throttle, apply_process_priority, rss_bytes
+from ..throttle import CpuMeter, Stopped, Throttle, apply_process_priority, rss_bytes
 from .job import Chunk, Result, Task, run_job
 
 JOIN_SECONDS = 5.0
@@ -65,6 +66,7 @@ class InlineRunner:
 class _Worker:
     process: BaseProcess
     conn: Connection
+    slot: int  # its place in the CPU ledger
     job: int | None = None
 
 
@@ -83,6 +85,10 @@ class ProcessPool:
         # spawn: no fork on Windows, and a fresh interpreter has no inherited handles or locks
         self._ctx = multiprocessing.get_context("spawn")
         self._stop = self._ctx.Event()
+        # CPU seconds used by the indexer (slot 0) and by each worker, so that none of them takes the load of the
+        # others for a busy machine. No lock: each process writes only its own slot
+        self._ledger = self._ctx.RawArray("d", size + 1)
+        throttle.cpu = CpuMeter(self._ledger)
         self._workers: list[_Worker] = []
 
     def has_slot(self) -> bool:
@@ -155,14 +161,16 @@ class ProcessPool:
             self._reap(w, deadline - time.monotonic())
 
     def _spawn(self) -> _Worker:
+        slot = min(set(range(1, self._size + 1)) - {w.slot for w in self._workers})
         parent, child = self._ctx.Pipe()
         # daemon: if the indexer exits without close(), multiprocessing terminates the workers; if it is
         # killed, they notice the closed pipe and exit
-        process = self._ctx.Process(target=_serve, args=(child, self._cfg, self._stop, self._paused_flag),
+        process = self._ctx.Process(target=_serve, args=(child, self._cfg, self._stop, self._paused_flag,
+                                                         self._ledger, slot),
                                     name="sindex-extract", daemon=True)
         process.start()
         child.close()  # only the worker holds this end, so a dying worker shows up as EOF here
-        worker = _Worker(process, parent)
+        worker = _Worker(process, parent, slot)
         self._workers.append(worker)
         return worker
 
@@ -181,11 +189,13 @@ class ProcessPool:
         return worker.process.exitcode
 
 
-def _serve(conn: Connection, cfg: Config, stop, paused_flag: Path) -> None:  # stop: a multiprocessing Event
+def _serve(conn: Connection, cfg: Config, stop, paused_flag: Path,  # stop: a multiprocessing Event
+           ledger: MutableSequence[float], slot: int) -> None:
     """Worker process: take tasks from the indexer until told to stop, recycling itself when it has grown."""
     apply_process_priority(cfg)
     quiet_third_party_logs()
-    throttle = Throttle(cfg, stop, extra_pause=lambda: "paused by user" if paused_flag.exists() else None)
+    throttle = Throttle(cfg, stop, extra_pause=lambda: "paused by user" if paused_flag.exists() else None,
+                        cpu=CpuMeter(ledger, slot))
     done = 0
     try:
         while (task := conn.recv()) is not None:

@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 
 from sindex import db
+from sindex.changes import REASON_DELETE, REASON_RENAME_NEW, JournalError
 from sindex.indexer import Indexer
 from sindex.search import search
-from sindex.usn import REASON_DELETE, REASON_RENAME_NEW, Journal, JournalError, fs_type
+from sindex.usn import Journal, fs_type
 
 
 def _journal(path: Path) -> Journal:

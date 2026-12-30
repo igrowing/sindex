@@ -1,25 +1,27 @@
 # AGENTS.md - Project Context & Operational Rules for AI Agents
 
-This file provides non-negotiable architectural context, programming standards, and verification workflows for autonomous agents working on this Python codebase (`sindex`, a Windows service that full-text indexes local files). Read and internalize this file entirely before executing any tasks. `README.md` is for users, `CONTRIBUTING.md` explains how to run it from source; this file explains how to change it.
+This file provides non-negotiable architectural context, programming standards, and verification workflows for autonomous agents working on this Python codebase (`sindex`, a background service that full-text indexes local files). Read and internalize this file entirely before executing any tasks. `README.md` is for users, `CONTRIBUTING.md` explains how to run it from source; this file explains how to change it.
 
 ---
 
 ## 1. Project Overview & Architecture Blueprint
 
-`sindex` targets **Windows 11 only** and Python 3.12+. Its defining requirement is **minimal CPU/RAM (and SSD-write) usage, even at the price of slower indexing**. Every change is judged against that first.
+`sindex` targets **Windows 11, Linux (Ubuntu, Fedora, openSUSE) and macOS (WIP)**, and Python 3.12+. Windows runs it as a system service; Linux and macOS (WIP) as a per-user service (see `plans/cross-platform.md`). Its defining requirement is **minimal CPU/RAM (and SSD-write) usage, even at the price of slower indexing**. Every change is judged against that first.
 
 ### Module Layer Convention
 
 Do not mix parsing, storage, and presentation. The boundaries that must hold:
 * `sindex/extract/` and `sindex/textnorm.py` : Pure content handling. `extract/*` turns a binary stream into text pieces (generators) and raises `ExtractError` / `NotText`; `textnorm` is pure text-in/text-out. Neither may import `db`, `search`, `scanner`, `indexer`, `service`, `web`, `control`, or `cli` (`extract` may use `config` and `throttle`).
-* `sindex/config.py`, `filters.py`, `throttle.py`, `usn.py`, `scanner.py` : Configuration, path rules, resource control, NTFS change journal, directory walking.
+* `sindex/config.py`, `filters.py`, `paths.py`, `changes.py`, `throttle.py`, `scanner.py` : Configuration, path rules, how paths compare, change records, resource control, directory walking.
+* `sindex/platform/` : everything that differs between operating systems (`windows.py`, `linux.py`, `macos.py`, `posix.py` for what the last two share). `usn.py` and `usersession.py` are Windows code used only by `platform/windows.py`.
 * `sindex/db.py`, `sindex/search.py`, `sindex/control.py` : Schema and connection settings, query building, and read-only statistics. SQL lives in these files plus `scanner.py` and `indexer.py`. The web layer contains no SQL of its own.
 * `sindex/indexer.py` : The indexer process is the **only writer** of the database (it drives `scanner.py` and the `db.py` helpers). It runs as a child process that the supervisor recycles; all work is persisted in the `queue` table so a restart loses nothing.
 * `sindex/service.py`, `sindex/web/`, `sindex/cli.py` : Supervisor (never parses files), local web UI (read-only DB connection; controls the indexer only through files: `paused`, `requests/`, `status.json`), and entry points.
 
 ### Core Design Patterns
-* **Explicit dependencies:** Pass `Config` (and connections, throttles) as arguments. No module-level singletons or mutable globals; the one exception is `throttle._job_handle`, which must stay alive for the whole process. Construct long-lived objects only at entry points (`cli.py`, `service.py`, `indexer.main`).
-* **Windows isolation:** `ctypes`/pywin32 code lives only in `throttle.py`, `usn.py`, `usersession.py`, `service.py`, and the service commands of `cli.py`. Import pywin32 lazily where it is not always needed. Do not add cross-platform shims, and do not scatter `sys.platform` checks through business logic.
+* **Paths:** never hard-code a separator or `.lower()` a path: use `os.sep`, `paths.fold()` and `db.under()`. Linux names differ by case.
+* **Explicit dependencies:** Pass `Config` (and connections, throttles) as arguments. No module-level singletons or mutable globals; the one exception is `platform.windows._job_handle`, which must stay alive for the whole process. Construct long-lived objects only at entry points (`cli.py`, `service.py`, `indexer.main`).
+* **Operating system isolation:** OS calls live only in `sindex/platform/`, `usn.py`, `usersession.py`, `service.py`, and the Windows service commands of `cli.py`. Only `platform/__init__.py` (and `paths.py`) look at `sys.platform`; other modules import the functions from `sindex.platform`. Import pywin32 lazily. `linux.py` and `macos.py` must stay importable on Windows, so that their parsing is tested everywhere.
 * **Streaming and bounded memory:** Never read a whole file, archive member, or result set into memory when it can be streamed (64 KB blocks, incremental decoders, `iterparse`/expat, one PDF page at a time, one directory at a time). New extractors must cooperate with `Throttle` (`checkpoint()` / `consume()`).
 * **One writer, batched writes:** Only `indexer.py` writes to `index.db`. The web layer reads through `db.connect(..., readonly=True)` and controls the indexer only through files. See the write-batching notes in `indexer.py` and docs/performance.md before touching any write path.
 * **Text goes through `textnorm`:** Everything stored in the FTS index goes through `textnorm.normalize()`, and every user query goes through `search.build_match()`, or matching silently breaks (CJK bigrams, Greek/Hebrew/Arabic marks).

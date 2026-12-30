@@ -9,8 +9,8 @@ import time
 import pytest
 
 from sindex import config, control
+from sindex.platform import default_roots
 from sindex.service import Supervisor
-from sindex.usn import fixed_drives
 
 from .conftest import call
 
@@ -189,4 +189,5 @@ def test_settings_api_lists_the_drives_that_stand_in_for_no_roots(web):
     data = json.loads(body)
     assert status == 200
     assert data["values"]["roots"] == []  # the file stays empty; the drives are only shown
-    assert data["default_roots"] == fixed_drives() and data["default_roots"]
+    assert data["default_roots"] == default_roots() and data["default_roots"]
+    assert set(data["unused"]) <= data["values"].keys(), "the page hides these, so they must be settings"

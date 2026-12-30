@@ -7,14 +7,13 @@ import json
 import logging
 import os
 import sqlite3
-import subprocess
 import time
 import uuid
 from dataclasses import dataclass
 
-from . import config, db, launcher, usersession
+from . import config, db, platform
 from .config import Config
-from .usn import fixed_drives
+from .paths import COLLATION, fold
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +52,7 @@ def request_retry(cfg: Config, status: str) -> None:
 
 
 def request_rebuild(cfg: Config) -> None:
-    """Ask the indexer to read every file under the roots again."""
+    """Ask the indexer to delete the index and read every file under the roots again."""
     _request(cfg, {"rebuild": True})
 
 
@@ -124,13 +123,14 @@ MAX_FOLDERS = 2000  # subfolders returned for one folder; more than this is not 
 
 
 def list_folders(path: str) -> dict:
-    """The subfolders of `path`, for the folder picker of the Settings page; "" lists the fixed drives.
+    """The subfolders of `path`, for the folder picker of the Settings page; "" lists where to start:
+    the drives, or on Linux and macOS the home folder, the whole computer and the mounted disks.
 
     Raises ValueError (with a message for the user) when `path` is not a folder that can be read.
     """
     if not path:
-        return {"path": "", "parent": None, "folders": [{"name": d, "path": d} for d in fixed_drives()],
-                "truncated": False}
+        return {"path": "", "parent": None, "truncated": False,
+                "folders": [{"name": name, "path": start} for name, start in platform.browse_roots()]}
     if not os.path.isabs(path):
         raise ValueError(f"{path} is not a full path")
     folder = os.path.normpath(path)
@@ -147,54 +147,22 @@ def list_folders(path: str) -> dict:
         raise ValueError(f"cannot open {folder}: {e.strerror}") from e
     names.sort(key=str.lower)
     parent = os.path.dirname(folder)
-    return {"path": folder, "parent": "" if parent == folder else parent,  # above a drive comes the drive list
+    return {"path": folder, "parent": "" if parent == folder else parent,  # above a drive or / comes that list
             "folders": [{"name": n, "path": os.path.join(folder, n)} for n in names[:MAX_FOLDERS]],
             "truncated": len(names) > MAX_FOLDERS}
 
 
 def open_file(path: str) -> None:
-    """Launch `path` in its OS-associated viewer, as a double-click in Explorer would.
-
-    Raises OSError when there is nothing associated with the file type or, in the installed service (LocalSystem
-    in Session 0, which has no desktop), when nobody is logged in at the console: it then starts a helper on the
-    desktop of that user that opens the file and focuses its window (see usersession.py).
-    """
-    if usersession.in_service_session():
-        # a viewer started from Session 0 may not take the foreground; this helper opens the file and focuses it
-        usersession.launch(subprocess.list2cmdline(launcher.helper_command("show", path)))
-        return
-    os.startfile(path)  # noqa: S606 -- token-gated like every other mutating action; see web/server.py
+    """Launch `path` in its associated program. OSError when that cannot be done."""
+    platform.open_file(path)
 
 
 def open_folder(path: str) -> None:
-    """Show the folder of the file `path` in Explorer, with the file selected when it still exists.
-
-    Like open_file() it shows the result on the desktop of the logged-in user. FileNotFoundError says the
-    folder is gone, ValueError that `path` is not a full path.
-    """
+    """Show the folder of the file `path`, with the file selected where the system can. FileNotFoundError says
+    the folder is gone, ValueError that `path` is not a full path."""
     if not os.path.isabs(path):
         raise ValueError(f"{path!r} is not a full path")
-    folder = os.path.dirname(path)
-    service = usersession.in_service_session()
-    if os.path.exists(path):
-        if service:
-            usersession.launch(f'explorer.exe /select,"{path}"')
-            return
-        try:
-            # A command line string on purpose: Explorer wants quotes around the path only, /select,"<path>".
-            # A list would have Python quote "/select,..." as a whole, and Explorer then ignores it and opens
-            # Documents. A path cannot hold a quote character. Explorer answers 1 even when it worked.
-            subprocess.run(f'explorer.exe /select,"{path}"', check=False, timeout=15)
-        except subprocess.TimeoutExpired as e:
-            raise OSError("Explorer did not answer") from e
-    elif os.path.isdir(folder):
-        # token-gated like open_file(); the file is gone, so there is nothing to select
-        if service:
-            usersession.launch(f'explorer.exe "{folder}"')
-        else:
-            os.startfile(folder)
-    else:
-        raise FileNotFoundError(f"the folder {folder} no longer exists")
+    platform.open_folder(path)
 
 
 def indexer_status(cfg: Config) -> dict:
@@ -249,8 +217,8 @@ class _Folder:
 def _chain(path: str) -> list[str]:
     """`path` and the folders above it, from the drive down: C:\\, C:\\Users, C:\\Users\\me."""
     drive, rest = os.path.splitdrive(path)
-    chain = [drive + "\\"]
-    for part in rest.split("\\"):
+    chain = [drive + os.sep]
+    for part in rest.split(os.sep):
         if part:
             chain.append(os.path.join(chain[-1], part))
     return chain
@@ -272,8 +240,8 @@ def disk_use(conn: sqlite3.Connection, cfg: Config, path: str = "", *, anywhere:
     limit = limit or (USE_TOP if anywhere else USE_ROWS)
     root = os.path.normpath(path) if path else ""
     if root.endswith(":"):  # normpath leaves "C:" without the backslash that makes it the drive's root folder
-        root += "\\"
-    root_key = root.lower()
+        root += os.sep
+    root_key = fold(root)
     files, text, unmeasured = conn.execute(
         "SELECT count(*), coalesce(sum(text_bytes), 0), coalesce(sum(text_bytes IS NULL), 0) FROM files").fetchone()
     names = conn.execute("SELECT count(*) FROM names").fetchone()[0]
@@ -282,7 +250,8 @@ def disk_use(conn: sqlite3.Connection, cfg: Config, path: str = "", *, anywhere:
 
     where, params = "", []
     if root and not anywhere:
-        where, params = "WHERE d.path = ? OR d.path LIKE ? ESCAPE '^'", [root, db.like_under(root)]
+        condition, params = db.under("d.path", root)
+        where = f"WHERE {condition}"
     # a backslash sorts after "-" or " ", which would put "C:\x-y" between "C:\x" and "C:\x\a"; as char(1)
     # it sorts before everything, so a folder's subfolders follow it directly
     rows = conn.execute(
@@ -292,10 +261,10 @@ def disk_use(conn: sqlite3.Connection, cfg: Config, path: str = "", *, anywhere:
                               sum(text_bytes IS NULL) AS unmeasured FROM files GROUP BY dir_id) f ON f.dir_id = d.id
             LEFT JOIN (SELECT dir_id, count(*) AS names FROM names GROUP BY dir_id) n ON n.dir_id = d.id
             {where}
-            ORDER BY replace(d.path, '\\', char(1)) COLLATE NOCASE""", params)
+            ORDER BY replace(d.path, '{os.sep}', char(1)) COLLATE {COLLATION}""", params)
 
     def row(f: _Folder) -> dict:
-        return {"path": f.path, "name": os.path.basename(f.path.rstrip("\\")) or f.path, "files": f.files,
+        return {"path": f.path, "name": os.path.basename(f.path.rstrip(os.sep)) or f.path, "files": f.files,
                 "names": f.names, "text_bytes": f.text, "own_text_bytes": f.own_text, "unmeasured": f.unmeasured,
                 "index_bytes": round(f.text * per_text), "share": f.text / text if text else 0.0}
 
