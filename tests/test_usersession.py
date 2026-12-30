@@ -32,7 +32,14 @@ def test_the_token_a_program_is_started_with_is_the_limited_one():
     advapi32.OpenProcessToken.restype = wintypes.BOOL
     assert advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x000F01FF, ctypes.byref(token))
 
-    limited = usersession._limited_token(token)
+    try:
+        limited = usersession._limited_token(token)
+    except OSError as e:
+        if e.winerror != 1346:  # ERROR_BAD_IMPERSONATION_LEVEL
+            raise
+        # only LocalSystem, which the service is, gets a linked token it can start programs with: an elevated
+        # administrator gets one that merely identifies the user
+        pytest.skip("an elevated shell cannot copy the linked token; this needs LocalSystem")
     try:
         assert usersession._elevation_type(limited) != usersession.TOKEN_ELEVATION_FULL
     finally:

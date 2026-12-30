@@ -28,7 +28,7 @@ jobs:
       PYTHONIOENCODING: utf-8
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Is this version released already?
         id: version
@@ -42,7 +42,7 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "new=$("$new".ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: steps.version.outputs.new == 'true'
         with:
           python-version: "3.12"

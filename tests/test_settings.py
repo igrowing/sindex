@@ -194,10 +194,20 @@ def test_settings_api_lists_the_drives_that_stand_in_for_no_roots(web):
 
 
 def test_settings_requests_keep_their_order_when_the_clock_does_not_advance(cfg, monkeypatch):
-    # the clock of Windows moves in steps of up to 16 ms
+    # before Python 3.13 the clock of Windows moves in steps of up to 16 ms
     monkeypatch.setattr(control.time, "time_ns", lambda: 1_000)
     changes = [{"duty_factor": n / 10} for n in range(10)]
     for change in changes:
         control.request_settings(cfg, change)
 
     assert control.take_settings_requests(cfg) == changes
+
+
+def test_indexer_requests_keep_their_order_when_the_clock_does_not_advance(cfg, monkeypatch):
+    monkeypatch.setattr(control.time, "time_ns", lambda: 1_000)
+    paths = [str(cfg.data_dir / f"f{n}") for n in range(10)]
+    for path in paths:
+        control.request_reindex(cfg, path)
+
+    taken = sorted((cfg.data_dir / "requests").glob("*.json"))  # by name, as the indexer takes them
+    assert [json.loads(p.read_text(encoding="utf-8"))["path"] for p in taken] == paths
