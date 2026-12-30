@@ -1,6 +1,6 @@
 # AGENTS.md - Project Context & Operational Rules for AI Agents
 
-This file provides non-negotiable architectural context, programming standards, and verification workflows for autonomous agents working on this Python codebase (`sindex`, a Windows service that full-text indexes local files). Read and internalize this file entirely before executing any tasks. `README.md` explains what the project does and how to run it; this file explains how to change it.
+This file provides non-negotiable architectural context, programming standards, and verification workflows for autonomous agents working on this Python codebase (`sindex`, a Windows service that full-text indexes local files). Read and internalize this file entirely before executing any tasks. `README.md` is for users, `CONTRIBUTING.md` explains how to run it from source; this file explains how to change it.
 
 ---
 
@@ -21,7 +21,7 @@ Do not mix parsing, storage, and presentation. The boundaries that must hold:
 * **Explicit dependencies:** Pass `Config` (and connections, throttles) as arguments. No module-level singletons or mutable globals; the one exception is `throttle._job_handle`, which must stay alive for the whole process. Construct long-lived objects only at entry points (`cli.py`, `service.py`, `indexer.main`).
 * **Windows isolation:** `ctypes`/pywin32 code lives only in `throttle.py`, `usn.py`, `usersession.py`, `service.py`, and the service commands of `cli.py`. Import pywin32 lazily where it is not always needed. Do not add cross-platform shims, and do not scatter `sys.platform` checks through business logic.
 * **Streaming and bounded memory:** Never read a whole file, archive member, or result set into memory when it can be streamed (64 KB blocks, incremental decoders, `iterparse`/expat, one PDF page at a time, one directory at a time). New extractors must cooperate with `Throttle` (`checkpoint()` / `consume()`).
-* **One writer, batched writes:** Only `indexer.py` writes to `index.db`. The web layer reads through `db.connect(..., readonly=True)` and controls the indexer only through files. See the write-batching notes in `indexer.py` and the README before touching any write path.
+* **One writer, batched writes:** Only `indexer.py` writes to `index.db`. The web layer reads through `db.connect(..., readonly=True)` and controls the indexer only through files. See the write-batching notes in `indexer.py` and docs/performance.md before touching any write path.
 * **Text goes through `textnorm`:** Everything stored in the FTS index goes through `textnorm.normalize()`, and every user query goes through `search.build_match()`, or matching silently breaks (CJK bigrams, Greek/Hebrew/Arabic marks).
 
 ---
@@ -111,7 +111,7 @@ B. Verify the codebase is in a functional state to isolate future errors:
   * On removal of obsolete, unused, or merged functions, remove the corresponding unit tests.
   * On changes in functions, adapt the related unit tests accordingly.
 3. **Don't repeat yourself:** Before implementing any functionality, review existing modules for similar functionality; often what is needed already exists, so just call and reuse it. If a slight modification to an existing function is needed and it has only 1-2 call sites, enhance that function and adapt the call sites. If a significant modification is needed, or there are many call sites, add a function with the larger functional span and let the older, narrower one call it. Add a new function only if nothing similar exists.
-4. **Resource budget (for anything touching indexing, extraction, or storage):** memory stays bounded (stream, do not load), work goes through `Throttle`, and write volume is not increased by accident. If you change how or when the database is written, measure it instead of assuming, for example by comparing `psutil.Process().io_counters().write_bytes` before and after indexing the same folder (`psutil` is not a project dependency; install it in the venv for measurement only). Do not put `SAVEPOINT`s around each file, and keep write batches within the SQLite page cache (see the README section on batched writes).
+4. **Resource budget (for anything touching indexing, extraction, or storage):** memory stays bounded (stream, do not load), work goes through `Throttle`, and write volume is not increased by accident. If you change how or when the database is written, measure it instead of assuming, for example by comparing `psutil.Process().io_counters().write_bytes` before and after indexing the same folder (`psutil` is not a project dependency; install it in the venv for measurement only). Do not put `SAVEPOINT`s around each file, and keep write batches within the SQLite page cache (see the batched writes section of docs/performance.md).
 
 ### Step 3: Self-Correction & Automated Cleaning
 Before presenting your changes for human review, clean your workspace of transient tracking code:

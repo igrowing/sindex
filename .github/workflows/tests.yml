@@ -1,10 +1,12 @@
 name: tests
 
-# Lint and unit tests on every push to any branch. Tags are not matched by `branches`, so a tag push is handled by
-# release.yml, which calls this workflow first and only builds when it passes.
+# Lint and unit tests on every push to any branch but main, and on every pull request into main.
+# A push to main is handled by release.yml, which calls this workflow first and only builds when it passes.
 on:
   push:
-    branches: ["**"]
+    branches-ignore: [main]
+  pull_request:
+    branches: [main]
   workflow_call:
 
 permissions:

@@ -135,7 +135,7 @@ class Indexer:
     # parallel, so a commit waits until the files in flight are complete (_settle): a
     # committed half file would be visible to searches until it is finished.
     #
-    # Two things must hold for this to save writes (measured, see README):
+    # Two things must hold for this to save writes (measured, see docs/performance.md):
     #  - no SAVEPOINT per file: FTS5 flushes to a new segment at every savepoint, which
     #    brings the small-segment write amplification straight back. Interrupted files
     #    are instead removed again by _abandon_jobs().

@@ -147,7 +147,7 @@ class Config:
 
 
 # What a new config.toml starts with where it differs from the Config defaults: the defaults are the most
-# frugal setting, a fresh file is the faster one that the throttling table in the README recommends.
+# frugal setting, a fresh file is the faster one that the throttling table in docs/performance.md recommends.
 FRESH_INSTALL = {
     "efficiency_mode": False, "background_io": False, "cpu_rate_percent": 0, "memory_limit_mb": 512,
     "duty_factor": 0.1, "read_mb_per_sec": 0, "pause_on_battery": False, "pause_when_cpu_busy_percent": 80,
@@ -155,7 +155,7 @@ FRESH_INSTALL = {
     "sqlite_cache_mb": 64,
 }
 
-# Throttle presets for the web UI. The numbers are the measured steps in the README: indexing 2,506 files took
+# Throttle presets for the web UI. The numbers are the measured steps in docs/performance.md: indexing 2,506 files took
 # 22 s, 9 s and 3.8 s. Everything else in [throttle] is left as it is.
 THROTTLE_PRESETS: dict[str, dict] = {
     "background": {"efficiency_mode": True, "background_io": True, "duty_factor": 1.0, "read_mb_per_sec": 4.0,

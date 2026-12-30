@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 BUILD_DIR = ROOT / "build"
-ICON = HERE / "sindex.ico"  # optional; see README's "Windows executable" section for format/size
+ICON = HERE / "sindex.ico"  # optional; used when the file exists
 
 # version lives only in pyproject.toml (see AGENTS.md); read it the same way the app does at runtime
 _version = importlib.metadata.version("sindex")

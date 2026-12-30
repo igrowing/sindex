@@ -2,7 +2,7 @@
 
 `sindex` is a Windows 11 service that full-text indexes local files and serves a local search page. Every design
 decision is judged against one requirement: **minimal CPU, RAM and SSD writes, even if indexing gets slower.**
-`README.md` explains what it does and how to run it; `AGENTS.md` explains how to change it. This file explains how
+`README.md` explains what it does and how to install it; `AGENTS.md` explains how to change it. This file explains how
 the pieces fit together.
 
 The diagrams are [Mermaid](https://mermaid.js.org/) and render on GitHub and in VS Code's Markdown preview.
@@ -865,6 +865,41 @@ flowchart TB
 Every extractor reads through `ThrottledReader`, which calls `Throttle.consume()` on each read, so pacing needs no
 cooperation from the parser beyond using the reader it is given. `ProcessPool` divides `read_mb_per_sec` by the worker
 count so the limit holds for the whole indexer.
+
+The numbers here are the frugal defaults; a new installation starts with faster ones (see
+[docs/performance.md](docs/performance.md#two-sets-of-defaults)).
+
+### How it stays light
+
+- The service process only supervises and serves the web UI. A separate child process does all parsing. It runs at
+  IDLE priority in background mode (low I/O and memory priority) with EcoQoS ("Efficiency mode" in Task Manager),
+  inside a Job Object with a hard memory cap (256 MB) and a hard CPU cap (10% of the machine).
+- The child is restarted every 1000 files or when it grows past 150 MB. Work is persisted in the `queue` table.
+  Only a new process gives memory back to Windows, which is why `sindex index` also runs the indexer as recycled
+  children. PDFs are the heavy part, because pypdf parses whole pages: a page can need 30 to 130 MB while it is
+  decoded. After each page the decoded objects are dropped, and a page that does not fit under the 256 MB cap is
+  skipped without losing the rest of the document.
+- Parsing runs in `extract_workers` extra processes (3 by default), because a Python process can use one core at most
+  and PDF parsing is where nearly all the time goes. The indexer hands each queued file to a free worker and only
+  stores the text that comes back, so it stays the single writer of the database. Workers are started when first
+  needed, replaced when they grow past `recycle_rss_mb` or after `recycle_after_files` files (and if one dies, only its
+  file is recorded as an error), and end with the indexer, even if the service is killed. `extract_workers = 0`
+  parses in the indexer itself, one file at a time.
+- A duty cycle sleeps as long as it works (`duty_factor`) and reads are rate-limited (`read_mb_per_sec`). Indexing
+  pauses on battery, when the system is busy, or when you pause it.
+- Everything is streamed: 64 KB reads, incremental decoders, expat for Office XML, one PDF page at a time, and one
+  directory at a time while scanning. SQLite uses an 8 MB page cache and no mmap.
+
+### Search requests
+
+The web server answers requests on threads, at most two searches at a time, plus one slow search in the background.
+A newer search of the same browser tab cancels the older one inside SQLite, editing the box cancels the running one,
+and a search that is not slow and runs longer than 30 s is stopped. Regular expressions run on the third-party `regex` module, the only regular-expression library the
+program uses: unlike the standard `re` it can stop a match that has run away (a pattern that needs more than 0.5 s
+on one path or 1 s on one piece of text is refused with a message) and lets other threads work meanwhile, so a bad
+pattern cannot freeze the service. `requirements.txt` lists every third-party module. The Explorer search connector
+(`/api/search.rss`) asks on every keystroke and therefore uses the word index only, without the scan: a term with a
+wildcard at its start or inside finds nothing there.
 
 ---
 

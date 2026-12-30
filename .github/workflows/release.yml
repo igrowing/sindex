@@ -1,14 +1,18 @@
 name: release
 
-# Every new tag: run the tests, build the Windows executable and publish it as a GitHub release.
-#   1. raise `version` in pyproject.toml, commit, push
-#   2. git tag v<version> && git push origin v<version>
+# Every push to main, which includes a merged pull request: run the tests, build the Windows executable and publish
+# it as the GitHub release v<version>, with the version taken from pyproject.toml. The release creates the tag.
+# A push that does not raise the version publishes nothing, because that release exists already.
 on:
   push:
-    tags: ["**"]
+    branches: [main]
 
 permissions:
   contents: read
+
+# one release at a time, so that two quick pushes cannot publish the same version twice
+concurrency:
+  group: release
 
 jobs:
   tests:
@@ -22,48 +26,57 @@ jobs:
       contents: write  # creating the release and uploading its files
     env:
       PYTHONIOENCODING: utf-8
-      # a tag name is text somebody chose: it goes through the environment, never into a script body
-      TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Is this version released already?
+        id: version
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
+          $tag = "v$version"
+          $released = gh release list --limit 1000 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) { Write-Error "cannot list the releases"; exit 1 }
+          $new = @($released) -notcontains $tag
+          if (-not $new) { "::warning::$tag is released already; raise the version in pyproject.toml to publish" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "new=$("$new".ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - uses: actions/setup-python@v5
+        if: steps.version.outputs.new == 'true'
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
 
       - name: Install
+        if: steps.version.outputs.new == 'true'
         run: python -m pip install -e ".[build]"
 
-      - name: The tag must name the version being built
-        # the executable shows the version of pyproject.toml in its properties; a release called v1.0.0 that holds
-        # a 0.3.1 build would be mislabelled. A leading "v" is allowed.
-        run: |
-          $version = python -c "import importlib.metadata as m; print(m.version('sindex'))"
-          if ($env:TAG -ne $version -and $env:TAG -ne "v$version") {
-            Write-Error "tag '$env:TAG' does not match version $version in pyproject.toml; raise the version and tag again"
-            exit 1
-          }
-
       - name: Build sindex.exe
+        if: steps.version.outputs.new == 'true'
         run: python packaging/build.py
 
       - name: Smoke test
+        if: steps.version.outputs.new == 'true'
         run: |
           if (-not (Test-Path dist\sindex\sindex.exe)) { Write-Error "dist\sindex\sindex.exe was not built"; exit 1 }
           dist\sindex\sindex.exe --help
           if ($LASTEXITCODE -ne 0) { Write-Error "sindex.exe --help failed"; exit 1 }
 
       - name: Pack
+        if: steps.version.outputs.new == 'true'
+        # a fixed file name, so that releases/latest/download/<name> in the README always works
         run: |
-          $safe = $env:TAG -replace '[\\/]', '-'
-          $zip = "sindex-$safe-windows-x64.zip"
+          $zip = "sindex-windows-x64.zip"
           Compress-Archive -Path dist\sindex -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -Encoding ascii
-          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Publish the release
-        run: gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" --title $env:TAG --generate-notes --verify-tag
+        if: steps.version.outputs.new == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: >
+          gh release create $env:TAG sindex-windows-x64.zip sindex-windows-x64.zip.sha256
+          --target $env:GITHUB_SHA --title $env:TAG --generate-notes
